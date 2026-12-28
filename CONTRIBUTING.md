@@ -1,6 +1,12 @@
 # Contributing to Voodoo Engine
 
-Start with the [roadmap](https://github.com/german-webdev/voodoo-engine/issues/19). Check prerequisite evidence and pick a ready issue. Keep work open while required tests are missing. Record the issue number, scope, verification, blockers and next check. Use English for project communication, code comments, branch topics, commits, pull requests and release notes.
+Use English for project communication, code comments, branch topics, commits, pull requests and release notes.
+
+## Choosing and tracking work
+
+- Start with the [roadmap](https://github.com/german-webdev/voodoo-engine/issues/19). Choose a ready task from the current [milestone](https://github.com/german-webdev/voodoo-engine/milestones) after checking its dependencies.
+- Use [Issues](https://github.com/german-webdev/voodoo-engine/issues) for scope, acceptance criteria, verification evidence, blockers and the next check.
+- Maintainers update the existing issue card on the [project board](https://github.com/users/german-webdev/projects/5/views/1) at each transition. Move from `Backlog` to `Ready` when prerequisites are met, then to `In progress` when work starts and `In review` when the PR opens. Reserve `Done` for accepted work with a closed issue. Keep incomplete issues open even when CI passes.
 
 ## Branches and reviews
 
@@ -38,12 +44,14 @@ Run the [local checks](README.md) and `python tools/checks.py`. CI uses read-onl
 
 The owner has enabled pull requests, linear history and resolved conversations for `master`. Only squash merges are allowed. Deletion and force pushes to `master` are blocked. Only the owner may create `v*` tags. Moving or deleting those tags is prohibited.
 
-### Rolling out the required check
+The active strict ruleset `30683518` requires an up-to-date branch and a successful `ve-required` check from GitHub Actions before merging into `master`. A passing check leaves the review and acceptance requirements in place.
 
-The workflow produces `ve-required`. Binding that check to branch protection is a separate owner action. Track validation of the live rules in [#7](https://github.com/german-webdev/voodoo-engine/issues/7).
+### Validating the rules
+
+Track evidence for the following checks separately in [#7](https://github.com/german-webdev/voodoo-engine/issues/7).
 
 1. Observe the actual check on a disposable PR. Test invalid and corrected metadata, a failed test, cancellation, missing evidence and a clean rerun. Confirm docs-only and fork changes have the same checks.
-2. Confirm the exact check name and GitHub Actions source. The owner can then require `ve-required` on an up-to-date PR targeting `master`.
+2. After workflow changes, compare the emitted check name and GitHub Actions source with the strict rule for `master`. Check the merge status while the result is pending.
 3. For routine changes with one maintainer, document a self-review. Keep the platform-wide minimum at zero external approvals while following the independent review policy above. Once another eligible maintainer is available, require an independent review and dismiss stale approvals.
 4. Verify a controlled failure blocks merging without actually merging. Inspect bypass rights. Recheck after any rename. Verify owner-only creation and immutability of `v*` tags through the ruleset configuration.
 
