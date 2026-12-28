@@ -1,0 +1,15 @@
+[package]
+name = "voodoo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+voodoo-engine = { path = "../engine", features = ["http"] }
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
+rpassword = "7"
+zeroize = "1.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

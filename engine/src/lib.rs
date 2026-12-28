@@ -1,6 +1,8 @@
-//! Local, offline download queue. The host drives one owner and supplies blocks.
+//! Host-driven transfer queue and optional synchronous HTTP adapter.
 mod api;
 mod disk;
+#[cfg(feature = "http")]
+pub mod http;
 #[cfg(test)]
 mod permutations;
 mod platform;

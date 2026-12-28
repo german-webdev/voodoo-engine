@@ -1,7 +1,9 @@
 //! Single-use HTTP/1.1 connections. No ambient proxies, automatic redirects or retries.
 mod direct;
 mod policy;
+mod transfer;
 use direct::{Deadline, Direct};
+pub use transfer::Hints;
 #[cfg(test)]
 mod tests;
 use policy::{Policy, name, parse};
@@ -30,6 +32,9 @@ pub enum Error {
     RedirectLoop,
     RedirectLimit,
     Credentials,
+    Changed,
+    Sink,
+    Limit,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) trait Wire: Read + Write {}
@@ -139,6 +144,9 @@ fn valid(value: &str) -> bool {
 }
 
 impl Client {
+    pub fn validate(source: &str) -> Result<()> {
+        parse(source, None).map(drop)
+    }
     pub fn public() -> Self {
         Self {
             policy: Policy::Public,

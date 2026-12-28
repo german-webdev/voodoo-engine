@@ -37,7 +37,14 @@ fn isolated_sockets() {
     let target = format!("https://127.0.0.1:{port}/");
     let mut client = Client::loopback(port).unwrap();
     client.roots = roots;
-    assert_eq!(client.get(&target, Request::default()).unwrap().status, 200);
+    let mut body = Vec::new();
+    client
+        .receive(&target, false, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(body, b"x");
     assert_eq!(
         client.get(&target, Request::default()).err(),
         Some(Error::DeniedAddress)

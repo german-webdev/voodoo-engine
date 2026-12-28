@@ -292,7 +292,21 @@ impl Dir {
         native::sync(&self.file)
     }
     pub fn publish(&self, tree: bool, expected: Identity, root: &Self, name: &str) -> Result<()> {
-        let source = self.path.join("payload");
+        self.rename("payload", tree, expected, root, name)
+    }
+    #[cfg(feature = "http")]
+    pub fn publish_part(&self, stage: &str, expected: Identity, name: &str) -> Result<()> {
+        self.rename(stage, false, expected, self, name)
+    }
+    fn rename(
+        &self,
+        from: &str,
+        tree: bool,
+        expected: Identity,
+        root: &Self,
+        name: &str,
+    ) -> Result<()> {
+        let source = self.path.join(from);
         let file = checked_open(&source, tree, false, false, true)?;
         if identity(&file)? != expected {
             return Err(Error::Identity);
