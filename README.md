@@ -7,7 +7,13 @@ A standalone Rust library for managing transfers. The current prototype accepts 
 - One writer per private profile. API v1 includes versioned requests, replayable receipts, queue order, priority, pause, cancellation, snapshots and bounded event replay.
 - The host acquires a lease before reading a block. A worker synchronizes payload bytes before the owner commits progress. The host drives completion with `poll` or `drain`.
 - After reopening, unfinished transfers wait for explicit action. Recovery verifies committed ranges and reconciles interrupted publication. Inspect the final name through `inspect_local`.
-- Use only a new, empty, local test directory. Output layouts and root slots are fixed for the lab. Secrets are memory-only. The library has no HTTP or BitTorrent implementation, management listener, background service or installable CLI.
+- Use only a new, empty, local test directory. Output layouts and root slots are fixed for the lab. Secrets are memory-only. There is no management listener, background service, BitTorrent implementation or installable CLI.
+
+## HTTP transport
+
+The standalone `ve-http` crate provides a blocking HTTP/1.1 GET with single-use connections. The default public policy filters the entire resolver answer and connects to one approved IP. HTTPS verifies the original host against the bundled WebPKI roots. Redirects repeat admission, stop after five hops and drop authorization across origins. The separate loopback policy permits only 127.0.0.1 on one explicit port. Neither mode reads proxy variables, follows redirects in a lower layer or retries failed connections. Errors report categories without the URL. The transport exposes raw response bodies. File framing and verification are still pending.
+
+Run `cargo test --frozen -p ve-http` for the injected DNS and TLS cases. On a disposable Ubuntu runner with iproute2, util-linux and strace, `bash tools/isolated.sh` creates a loopback-only network namespace with sudo, drops privileges and checks actual socket destinations. The control must be observed and blocked. No host routing changes are required.
 
 ## Local verification
 
