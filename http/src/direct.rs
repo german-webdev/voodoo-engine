@@ -14,26 +14,44 @@ use std::{
 pub(super) struct Direct;
 
 #[derive(Clone)]
-pub(super) struct Deadline(Rc<Cell<Option<Instant>>>, fn() -> bool);
+pub(super) struct Deadline {
+    end: Rc<Cell<Option<Instant>>>,
+    cancel: fn() -> bool,
+    group: Option<Arc<AtomicBool>>,
+}
+#[derive(Debug)]
+pub(super) struct Canceled;
+impl std::fmt::Display for Canceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transfer canceled")
+    }
+}
+impl std::error::Error for Canceled {}
 
 impl Deadline {
-    pub fn new(cancel: fn() -> bool) -> Self {
-        Self(
-            Rc::new(Cell::new(Some(Instant::now() + Duration::from_secs(20)))),
+    pub fn new(cancel: fn() -> bool, group: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            end: Rc::new(Cell::new(Some(Instant::now() + Duration::from_secs(20)))),
             cancel,
-        )
+            group,
+        }
     }
 
     pub fn headers_complete(&self) {
-        self.0.set(None);
+        self.end.set(None);
     }
 
     fn remaining(&self) -> io::Result<Duration> {
-        if (self.1)() {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+        if (self.cancel)()
+            || self
+                .group
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(io::Error::other(Canceled));
         }
         let idle = Duration::from_secs(5);
-        match self.0.get() {
+        match self.end.get() {
             None => Ok(idle),
             Some(end) => end
                 .checked_duration_since(Instant::now())
@@ -47,8 +65,33 @@ impl Deadline {
 struct Socket(TcpStream, Deadline);
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.set_read_timeout(Some(self.1.remaining()?))?;
-        self.0.read(buf)
+        let started = Instant::now();
+        let idle = self.1.remaining()?;
+        loop {
+            let left = idle
+                .saturating_sub(started.elapsed())
+                .min(self.1.remaining()?);
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let quantum = if self.1.group.is_some() {
+                left.min(Duration::from_millis(200))
+            } else {
+                left
+            };
+            self.0.set_read_timeout(Some(quantum))?;
+            match self.0.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
     }
 }
 impl Write for Socket {
@@ -101,10 +144,10 @@ impl Network for Direct {
 
 #[test]
 fn absolute_header_budget_does_not_reset_on_activity() {
-    let deadline = Deadline(
-        Rc::new(Cell::new(Some(Instant::now() - Duration::from_secs(1)))),
-        || false,
-    );
+    let deadline = Deadline::new(|| false, None);
+    deadline
+        .end
+        .set(Some(Instant::now() - Duration::from_secs(1)));
     assert_eq!(
         deadline.remaining().unwrap_err().kind(),
         io::ErrorKind::TimedOut

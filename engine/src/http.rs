@@ -42,6 +42,7 @@ impl Default for Policy {
 pub struct WriteEvent {
     pub id: u64,
     pub write_id: u64,
+    pub elapsed_us: u64,
     pub start: u64,
     pub end: u64,
 }
@@ -297,7 +298,7 @@ impl Engine {
                 stop: &stop,
                 rate,
                 start: Instant::now(),
-                received: 0,
+                due: Instant::now(),
                 policy,
                 writes: 0,
             };
@@ -406,7 +407,7 @@ struct Session<'a> {
     stop: &'a dyn Fn() -> bool,
     rate: Option<u64>,
     start: Instant,
-    received: u64,
+    due: Instant,
     policy: Policy,
     writes: u64,
 }
@@ -427,6 +428,7 @@ impl Session<'_> {
             observer(WriteEvent {
                 id: r.view.id,
                 write_id: self.writes,
+                elapsed_us: self.start.elapsed().as_micros() as u64,
                 start,
                 end: writer.cursor,
             });
@@ -435,10 +437,13 @@ impl Session<'_> {
     }
 
     fn throttle(&mut self, n: usize, aborted: impl Fn() -> bool) -> Outcome<()> {
-        self.received += n as u64;
         if let Some(rate) = self.rate {
-            let wait = Duration::from_secs_f64(self.received as f64 / rate as f64);
-            while self.start.elapsed() < wait && !(self.stop)() && !aborted() {
+            // Share one virtual clock across workers. An idle origin or disk
+            // may bank at most one second, regardless of how long it slept.
+            let now = Instant::now();
+            let oldest = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+            self.due = self.due.max(oldest) + Duration::from_secs_f64(n as f64 / rate as f64);
+            while Instant::now() < self.due && !(self.stop)() && !aborted() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }

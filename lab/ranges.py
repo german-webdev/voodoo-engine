@@ -68,11 +68,28 @@ class Handler(BaseHTTPRequestHandler):
             if tracked and first:
                 s.ready.wait(timeout=20)
             slow = not initial and lo == M and first
+            if tracked and first and s.mode == "burst":
+                time.sleep(3)
+            if s.mode == "drip" and not initial and not slow:
+                assert s.dripping.wait(3)
+                s.conflict_at = time.monotonic()
+                self.send_response(412)
+                self.end_headers()
+                return
             if s.mode == "fixed" and slow:
                 assert s.fast.wait(timeout=20)
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {lo}-{hi-1}/{len(DATA)}")
             self.send_header("ETag", '"other"' if slow and s.mode == "changed" else '"stable"')
+            if slow and s.mode == "drip":
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"0")
+                s.dripping.set()
+                for _ in range(60):
+                    time.sleep(.15)
+                    self.wfile.write(b"0")
+                return
             self.send_header("Content-Length", str(hi-lo))
             self.end_headers()
             if initial and s.slots > 1:
@@ -89,8 +106,8 @@ class Handler(BaseHTTPRequestHandler):
                     s.closed.set()
                     return
                 # Sustain slow remote progress across two independent windows.
-                for _ in range(8):
-                    time.sleep(.31)
+                for _ in range(16):
+                    time.sleep(.32)
                     self.wfile.write(DATA[lo:lo+M//4])
                     lo += M//4
             self.wfile.write(memoryview(DATA)[lo:hi])
@@ -131,11 +148,14 @@ def execute(slots, mode, root):
         s.errors, s.windows = [], []
         s.ready, s.lock = threading.Barrier(slots), threading.Lock()
         s.fast, s.closed = threading.Event(), threading.Event()
+        s.dripping = threading.Event()
         s.splitting, s.release = threading.Event(), threading.Event()
         threading.Thread(target=s.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{s.server_port}/object"
         args = [EXE, url, "--loopback", str(s.server_port), "-x", str(slots),
                 "--checksum", SHA, "--json", "--trace-writes"]
+        if mode == "burst":
+            args += ["--limit-rate", str(2*M)]
         if mode == "rate":
             args += ["--limit-rate", str(12*M)]
         if mode in ("adapt", "cancel", "rate"):
@@ -165,14 +185,30 @@ def execute(slots, mode, root):
             assert all(a[1] == b[0] for a,b in zip(joined,joined[1:]))
         else:
             p = subprocess.run(args, cwd=root, capture_output=True, timeout=90)
-            if mode == "changed":
+            if mode in ("changed", "drip"):
                 assert p.returncode == 3 and not (root / "object").exists()
                 assert b"RepresentationChanged" in p.stdout
+                if mode == "drip":
+                    assert time.monotonic() - s.conflict_at < 3
+                    print("HTTP-07 canceled incomplete chunk on conflict", flush=True)
                 return
             assert p.returncode == 0, (s.errors, p.stdout[-300:], p.stderr)
             spans = check_trace(p.stdout, True)
             if mode == "fixed" and slots > 1:
                 assert spans != sorted(spans)
+            if mode == "burst":
+                # Maximize bytes - rate*time over every contiguous write window.
+                sent = 0
+                low = float("inf")
+                for event in map(json.loads, p.stdout.splitlines()):
+                    if event["event"] != "written":
+                        continue
+                    w = event["write"]
+                    allowed = w["elapsed_us"] * (2*M) / 1e6
+                    low = min(low, sent - allowed)
+                    sent += w["end"] - w["start"]
+                    assert sent - allowed - low <= 2*M + 65536, w
+                print("API-05 bounded credit after idle", flush=True)
             if mode == "stall":
                 tail = sorted(s.windows[slots:])
                 assert s.closed.is_set() and tail[0][0] == 6*M and tail[-1][1] == 9*M
@@ -201,6 +237,6 @@ if __name__ == "__main__":
     for count in (1, 4, 8, 16):
         with tempfile.TemporaryDirectory() as work:
             execute(count, "fixed", Path(work))
-    for scenario in ("stall", "changed", "fixed-slow", "rate", "adapt", "cancel"):
+    for scenario in ("stall", "changed", "drip", "burst", "fixed-slow", "rate", "adapt", "cancel"):
         with tempfile.TemporaryDirectory() as work:
             execute(3, scenario, Path(work))

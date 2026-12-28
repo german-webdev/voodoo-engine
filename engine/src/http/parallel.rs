@@ -61,8 +61,9 @@ struct Block {
 }
 #[derive(Default)]
 struct Wave {
-    cancel: AtomicBool,
+    cancel: std::sync::Arc<AtomicBool>,
     pressured: AtomicBool,
+    pressure: std::sync::Mutex<Option<Instant>>,
     fastest: AtomicU64,
     adaptive: bool,
 }
@@ -73,6 +74,9 @@ impl Wave {
     fn split(&self, received: u64, left: u64, reading: Duration) -> bool {
         if !self.adaptive
             || self.pressured.load(Ordering::Relaxed)
+            || self.pressure.lock().map_or(true, |last| {
+                last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            })
             || left < 2 * MIB
             || reading < Duration::from_secs(2)
             || self.stopped()
@@ -91,6 +95,31 @@ impl Wave {
         alone - split > 0.5 && split < alone * 0.8
     }
 
+    fn submit(
+        &self,
+        tx: &SyncSender<Block>,
+        owner: usize,
+        offset: u64,
+        wire_end: u64,
+        data: &[u8],
+    ) -> ve_http::Result<()> {
+        let wait = Instant::now();
+        let (credit, rx) = mpsc::sync_channel(1);
+        tx.send(Block {
+            owner,
+            offset,
+            wire_end,
+            data: data.to_vec(),
+            credit,
+        })
+        .map_err(|_| TransportError::Canceled)?;
+        rx.recv().map_err(|_| TransportError::Canceled)?;
+        if wait.elapsed() > Duration::from_millis(100) {
+            *self.pressure.lock().map_err(|_| TransportError::Sink)? = Some(Instant::now());
+        }
+
+        Ok(())
+    }
     fn fetch(
         &self,
         mut client: Client,
@@ -110,21 +139,8 @@ impl Wave {
         let mut cut = false;
         let result = response.copy(&stop, |data| {
             reading += since.elapsed();
-            let wait = Instant::now();
-            let (credit, rx) = mpsc::sync_channel(1);
-            tx.send(Block {
-                owner,
-                offset,
-                wire_end,
-                data: data.to_vec(),
-                credit,
-            })
-            .map_err(|_| TransportError::Canceled)?;
-            rx.recv().map_err(|_| TransportError::Canceled)?;
+            self.submit(&tx, owner, offset, wire_end, data)?;
             offset += data.len() as u64;
-            if wait.elapsed() > Duration::from_millis(100) {
-                self.pressured.store(true, Ordering::Relaxed);
-            }
             if self.split(offset - span.start, wire_end - offset, reading) {
                 cut = true;
                 return Err(TransportError::Canceled);
@@ -190,6 +206,9 @@ impl Session<'_> {
                 return Err(Error::RecoveryConflict.into());
             }
             self.write(&mut lease.writer, r, file, &block.data, || wave.stopped())?;
+            if (self.stop)() || wave.stopped() {
+                return Err(Failure::Interrupted);
+            }
             block.credit.send(()).map_err(|_| Error::Internal)?;
         }
     }
@@ -204,7 +223,6 @@ impl Session<'_> {
         budget: &mut Budget<'_>,
     ) -> Outcome<()> {
         let source = self.request.source;
-        let factory = client.worker_factory();
         let origin = Client::origin(source).map_err(Failure::Transport)?;
         let total = r.progress.total.ok_or(Failure::RestartRequired)?;
         let tag = r
@@ -231,6 +249,7 @@ impl Session<'_> {
                 adaptive: self.policy.adaptive && self.rate.is_none() && slots > 1 && changes < 4,
                 ..Default::default()
             };
+            let factory = client.worker_factory(wave.cancel.clone());
             let (tx, rx) = mpsc::sync_channel(leases.len());
             let (local, results) = std::thread::scope(|scope| {
                 let mut handles = Vec::new();
@@ -401,7 +420,16 @@ fn http07_tail_requires_remote_slowdown_and_spare_capacity() {
     wave.fastest.store(4 * MIB, Ordering::Relaxed);
     assert!(!wave.split(MIB, 6 * MIB, Duration::from_secs(1)));
     assert!(eligible());
-    wave.pressured.store(true, Ordering::Relaxed);
+    // Hold a real disk credit and require a clean observation period afterwards.
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| wave.submit(&tx, 0, 0, 1, b"x"));
+        let block = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!job.is_finished());
+        block.credit.send(()).unwrap();
+        job.join().unwrap().unwrap();
+    });
     assert!(!eligible());
     let limited = Wave {
         adaptive: false,
@@ -409,4 +437,160 @@ fn http07_tail_requires_remote_slowdown_and_spare_capacity() {
         ..Default::default()
     };
     assert!(!limited.split(MIB, 6 * MIB, Duration::from_secs(3)));
+}
+
+#[test]
+fn http05_large_gaps_split_and_reassign_only_unwritten_suffixes() {
+    for i in 1..=1000u64 {
+        let n = (3 + i % 78) * MIB + i * 123;
+        let slots = 2 + i as usize % 15;
+        let start = i * 7;
+        let mut gaps = std::iter::once(start..n).collect::<Vec<_>>();
+        let mut complete = Vec::new();
+        let initial = plan(gaps.clone(), slots);
+        assert!(initial.len() > 1);
+        for (index, part) in initial.into_iter().rev().enumerate() {
+            let mut lease = Lease::new(part.clone());
+            let cut = if index % 2 == 0 {
+                part.start + (part.end - part.start) / 2
+            } else {
+                part.end
+            };
+            while lease.writer.cursor < cut {
+                let len = (cut - lease.writer.cursor).min(65536);
+                assert!(lease.accepts(lease.writer.cursor, len as usize));
+                lease.writer.cursor += len;
+            }
+            lease.active = false;
+            assert!(!lease.accepts(cut, 1));
+            let pos = gaps
+                .iter()
+                .position(|g| g.start <= part.start && cut <= g.end)
+                .unwrap();
+            let gap = gaps.swap_remove(pos);
+            if gap.start < part.start {
+                gaps.push(gap.start..part.start);
+            }
+            if cut < gap.end {
+                gaps.push(cut..gap.end);
+            }
+            complete.push(part.start..cut);
+        }
+        let mut cover = complete;
+        for g in gaps {
+            let mut at = g.start;
+            while at < g.end {
+                let next = plan(std::iter::once(at..g.end).collect(), slots);
+                at = next.last().unwrap().end;
+                cover.extend(next);
+            }
+        }
+        cover.sort_by_key(|r| r.start);
+        assert_eq!(cover[0].start, start);
+        assert!(cover.windows(2).all(|pair| pair[0].end == pair[1].start));
+        assert_eq!(cover.last().unwrap().end, n);
+    }
+}
+
+#[test]
+fn api05_cancel_while_writer_holds_the_credit() {
+    use std::sync::{Barrier, LazyLock};
+    static GATE: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+    fn hold(_: WriteEvent) {
+        GATE.wait();
+        GATE.wait();
+    }
+    let work = tempfile::tempdir().unwrap();
+    let engine = Engine::http_open(&work.path().join("profile"), Config::default()).unwrap();
+    let root = Dir::profile(work.path()).unwrap();
+    let key = Id::new().unwrap();
+    let mut file = root.file(&part(key), true, true).unwrap();
+    let mut r = Record {
+        view: Status {
+            id: 1,
+            phase: Phase::Paused,
+            bytes: 0,
+            name: None,
+            verified: false,
+        },
+        root: root.id().unwrap(),
+        file: identity(&file).unwrap(),
+        key,
+        expected: None,
+        digest: None,
+        private: false,
+        progress: Progress {
+            total: Some(4 * MIB),
+            ..Default::default()
+        },
+    };
+    let request = Download {
+        source: "https://a.test/file",
+        directory: work.path(),
+        stem: None,
+        expected: None,
+        conflict: Conflict::KeepBoth,
+        resume: None,
+        private: false,
+        bytes_per_second: None,
+    };
+    let stopped = AtomicBool::new(false);
+    let mut session = Session {
+        store: engine.http_store().unwrap(),
+        request: &request,
+        stop: &|| stopped.load(Ordering::Acquire),
+        rate: None,
+        start: Instant::now(),
+        due: Instant::now(),
+        policy: Policy {
+            on_write: Some(hold),
+            ..Default::default()
+        },
+        writes: 0,
+    };
+    let mut leases: Vec<_> = plan(std::iter::once(0..4 * MIB).collect(), 2)
+        .into_iter()
+        .map(Lease::new)
+        .collect();
+    let (tx, rx) = mpsc::sync_channel(2);
+    let mut credits = vec![];
+    for (owner, l) in leases.iter().enumerate() {
+        let (credit, back) = mpsc::sync_channel(1);
+        credits.push(back);
+        tx.send(Block {
+            owner,
+            offset: l.bounds.start,
+            wire_end: l.bounds.end,
+            data: vec![7; 4096],
+            credit,
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let wave = Wave::default();
+    std::thread::scope(|scope| {
+        let stopped_ref = &stopped;
+        scope.spawn(move || {
+            GATE.wait();
+            let held = credits
+                .iter()
+                .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            stopped_ref.store(true, Ordering::Release);
+            GATE.wait();
+            assert!(held);
+            for credit in credits {
+                assert!(matches!(
+                    credit.recv_timeout(Duration::from_secs(3)),
+                    Err(RecvTimeoutError::Disconnected)
+                ));
+            }
+        });
+        assert_eq!(
+            session.drain(&wave, &mut leases, rx, &mut r, &mut file),
+            Err(Failure::Interrupted)
+        );
+    });
+    assert_eq!(session.writes, 1);
+    assert_eq!(file.metadata().unwrap().len(), 4096);
+    assert_eq!(r.view.bytes, 0);
 }

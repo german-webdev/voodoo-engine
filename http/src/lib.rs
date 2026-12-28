@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 use url::{Position, Url};
 use zeroize::Zeroizing;
@@ -65,6 +65,7 @@ pub struct Client {
     policy: Policy,
     network: Box<dyn Network>,
     cancel: fn() -> bool,
+    group: Option<Arc<AtomicBool>>,
     roots: RootCertStore,
 }
 
@@ -103,6 +104,9 @@ impl Response<'_> {
 }
 
 fn transport_error(err: std::io::Error, fallback: Error) -> Error {
+    if err.get_ref().is_some_and(|e| e.is::<direct::Canceled>()) {
+        return Error::Canceled;
+    }
     match err.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Error::Timeout,
         _ => fallback,
@@ -161,13 +165,17 @@ impl Client {
 
     /// Construct single-use workers with the caller's exact address policy, trust
     /// roots and cancellation signal. No socket or TLS state crosses threads.
-    pub fn worker_factory(&self) -> impl Fn() -> Client + Send + Sync + use<> {
+    pub fn worker_factory(
+        &self,
+        group: Arc<AtomicBool>,
+    ) -> impl Fn() -> Client + Send + Sync + use<> {
         let policy = self.policy;
         let cancel = self.cancel;
         let roots = self.roots.clone();
         move || Client {
             policy,
             cancel,
+            group: Some(group.clone()),
             network: Box::new(Direct),
             roots: roots.clone(),
         }
@@ -177,6 +185,7 @@ impl Client {
             policy: Policy::Public,
             network: Box::new(Direct),
             cancel: || false,
+            group: None,
             roots: RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
     }
@@ -249,7 +258,7 @@ impl Client {
             if stop() || (self.cancel)() {
                 return Err(Error::Canceled);
             }
-            let deadline = Deadline::new(self.cancel);
+            let deadline = Deadline::new(self.cancel, self.group.clone());
             let tcp = self.network.connect(dest, deadline.clone())?;
             if stop() || (self.cancel)() {
                 return Err(Error::Canceled);
