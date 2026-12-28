@@ -47,6 +47,20 @@ def trace(path, size):
     return cursor
 
 
+def sample_child(p, usage):
+    try:
+        return usage.sample(p.pid)
+    except OSError:
+        # Linux may tear down /proc/<pid>/fd just before waitpid sees exit.
+        # Only forgive the last sample for a confirmed exit. Keep observing
+        # siblings on a persistent counter failure, but invalidate that row.
+        try:
+            p.wait(timeout=.01)
+        except subprocess.TimeoutExpired:
+            return None
+        return 0, 0
+
+
 def observe(processes, paths, usage, start, deadline, result):
     tick = PLAN["poll_ms"]/1000
     slot = result["polls"] = result["missed"] = 0
@@ -64,13 +78,13 @@ def observe(processes, paths, usage, start, deadline, result):
         rss = handles = 0
         for p in processes:
             if p.poll() is None:
-                try:
-                    size, count = usage.sample(p.pid)
-                    rss += size
-                    handles += count
-                except OSError:
-                    if p.poll() is None:
-                        raise
+                sample = sample_child(p, usage)
+                if sample is None:
+                    result["resource_failure"] = True
+                    continue
+                size, count = sample
+                rss += size
+                handles += count
         result["rss"] = max(result["rss"], rss)
         result["handles"] = max(result["handles"], handles)
         if "publish_us" not in result and all((d/"out"/"object").is_file() for d in paths):
@@ -173,6 +187,8 @@ def attempt(exe, data, digest, profile, index, mode):
             errors.append("TimeoutError")
         row["client_written"] = audit(launched, codes, issues, len(data))
         errors.extend(f"job{i}-{error}" for i, group in enumerate(issues) for error in group)
+        if row.pop("resource_failure", False):
+            errors.append("missing-resource-sample")
         if "publish_us" not in row:
             errors.append("no-publication")
         if tail:

@@ -16,6 +16,10 @@ Use qualification.json, synthetic VE-FIXTURE-1 blocks, fresh private directories
 
 The original Windows soak stopped after a transport connection failure in one lane near the start of the second measured wave. Keep this failure in the record. A separate recovery-enabled soak allows two bounded retries per generation and records retries, request counts, disconnections and extra submitted body. Keep every other parameter, including the zero-retry comparison profiles, unchanged. Require all output digests and complete windows. The repeat cannot establish a clean zero-retry pass.
 
+### Linux observer amendment
+
+Retain the entire first WSL series as failed and exclude it from timing comparisons. The observer could lose access to a terminating child's descriptor directory before collecting its exit status. For a separate, complete WSL repeat, allow up to 10 ms to collect an exit after a counter read error. An exited process contributes no live resources. A still-running process with a missing sample invalidates the row without interrupting siblings. Keep the same executable, workload, ordering and thresholds. Do not pool the series.
+
 ## Reproduce
 
 Use the repository root with dependencies prepared as described in the README. Run the following separately on an idle host. Substitute the absolute path of the unpacked CLI from the corresponding release archive. Windows executables have the .exe suffix. Use a new local CSV path each time. The observer checks the executable SHA-256 before a full series. Only the soak observer requires psutil. It was tested with version 7.2.2. Allow space for temporary files and the queue's retained history.

@@ -6,7 +6,9 @@ import tempfile
 import unittest
 
 from profile_http import MIB, PLAN, verify_file
-from qualify import MARKER, audit, check_outputs, schedule, trace
+from qualify import MARKER, audit, check_outputs, sample_child, schedule, trace
+from subprocess import TimeoutExpired
+from unittest.mock import Mock
 from hashlib import sha256
 from report_http import load, paired, rank, summarize, validate
 
@@ -42,6 +44,16 @@ class Qualification(unittest.TestCase):
             path.write_text("# win32 3.13 wrong wrong smoke\n")
             self.assertRaises(ValueError, load, path)
             self.assertRaises(ValueError, verify_file, path, PLAN["fixtures_mib"]["25"])
+
+    def test_process_teardown_race(self):
+        child, usage = Mock(pid=31), Mock()
+        usage.sample.side_effect = PermissionError()
+        child.wait.return_value = 0
+        self.assertEqual(sample_child(child, usage), (0, 0))
+        child.wait.assert_called_once_with(timeout=.01)
+        child.wait.side_effect = TimeoutExpired("probe", .01)
+        self.assertIsNone(sample_child(child, usage))
+        child.kill.assert_not_called()
 
     def test_concurrent_exit_is_per_job(self):
         with tempfile.TemporaryDirectory() as work:
