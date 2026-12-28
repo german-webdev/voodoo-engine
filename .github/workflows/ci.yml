@@ -75,6 +75,7 @@ jobs:
       - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
       - run: cargo fetch --locked
       - run: python3 tools/desktop.py
+      - run: bash tools/isolated.sh
       - id: evidence
         shell: bash
         run: echo "verified=yes" >> "$GITHUB_OUTPUT"
