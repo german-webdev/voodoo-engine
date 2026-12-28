@@ -1,6 +1,6 @@
 # BitTorrent candidate screen
 
-[W12 / #15](https://github.com/german-webdev/voodoo-engine/issues/15) stops at **BT-11 for both builds**. Neither qualifies for the remaining suite or for integration. The [decision](https://github.com/german-webdev/voodoo-engine/issues/16) must retain all mandatory formats. These are isolated API probes. There is no production adapter, engine dependency or CLI change.
+[W12 / #15](https://github.com/german-webdev/voodoo-engine/issues/15) stops at **BT-11 for both builds**. Neither qualifies for the remaining suite or for integration. The [decision](BITTORRENT-DECISION.md) retains all mandatory formats. These are isolated API probes. There is no production adapter, engine dependency or CLI change.
 
 ## Reproduction
 
