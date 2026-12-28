@@ -109,6 +109,9 @@ fn copy_body(
                 return Err(Error::Protocol);
             }
             total = total.checked_add(n as u64).ok_or(Error::Protocol)?;
+            if total > MAX_BODY {
+                return Err(Error::Limit);
+            }
             sink(&buf[..n])?;
             left -= n as u64;
         }
@@ -215,7 +218,12 @@ impl Client {
             });
             url = r.url.clone();
             let chunked = te.is_some();
-            offset += copy_body(&mut r.body, chunked, len, &mut sink)?;
+            offset += copy_body(&mut r.body, chunked, len, &mut |block| {
+                if stop() {
+                    return Err(Error::Canceled);
+                }
+                sink(block)
+            })?;
             if !more {
                 return hints.ok_or(Error::Protocol);
             }

@@ -68,7 +68,11 @@ fn verify(file: &mut File, record: &Record) -> Result<()> {
     file.rewind()?;
     let mut sha = Sha256::new();
     std::io::copy(file, &mut sha)?;
-    if Some(sha.finalize().into()) != record.digest {
+    if Some(sha.finalize().into()) != record.digest
+        || record
+            .expected
+            .is_some_and(|sum| Some(sum) != record.digest)
+    {
         return Err(Error::HashMismatch);
     }
     Ok(())
@@ -163,6 +167,7 @@ impl Engine {
             }
             root.sync()?;
             record.view.phase = Phase::Completed;
+            record.view.verified = record.expected.is_some();
             store.http_save(&record)?;
             return Ok(record.view);
         }
@@ -236,7 +241,6 @@ impl Engine {
             request.stem,
             request.private || request.source.contains('?'),
         )?;
-        record.view.verified = record.expected.is_some();
         for n in 0..=u8::MAX {
             let candidate = numbered(&name, false, n)?;
             if root.exists(&candidate)? {
@@ -255,6 +259,7 @@ impl Engine {
                 Ok(()) => {
                     root.sync()?;
                     record.view.phase = Phase::Completed;
+                    record.view.verified = record.expected.is_some();
                     store.http_save(&record)?;
                     return Ok(record.view);
                 }
@@ -296,7 +301,7 @@ fn http09_recover_intent_locally_and_reject_same_identity_mutation() {
             phase: Phase::Publishing,
             bytes: 4,
             name: Some(name.into()),
-            verified: true,
+            verified: false,
         },
         root: root.id().unwrap(),
         key,
@@ -330,6 +335,7 @@ fn http09_recover_intent_locally_and_reject_same_identity_mutation() {
     drop(file);
     assert_eq!(resume().unwrap_err(), Failure::Engine(Error::HashMismatch));
     assert!(!root.exists(name).unwrap());
+    assert!(!profile().http_list().unwrap()[0].verified);
     root.file(&stage, false, true)
         .unwrap()
         .write_all(b"good")
