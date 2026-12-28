@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "subject": "v0.3.0-alpha.1",
+  "revision": "062459d93aa89138edc08aba0a1f01721d2e0336",
+  "binaries": {
+    "win32": "efef9e48475898e7014e33bc5ed9b4edffb54f090d48d22ea0d59183c6e6bfed",
+    "linux": "e45ae07460b1fa5aad435de5bd226e058d2d58db32dba96f1f9ad508e5cba6e6"
+  },
+  "fixtures_mib": {
+    "25": "70dfcccbb2eed37e74492617e935059e1017e1c41e50e8f12d2ad5b1af6fbb1c",
+    "64": "6a069cdef35fbec41392b6bfecd49424be68d1f860753a5f723ad122ff1ed1c8",
+    "256": "2b187e22fca4684fd36ee436fce513e50334de4bfa613d60b3aab49a77c28373"
+  },
+  "profiles": [
+    {
+      "name": "single",
+      "mib": 25,
+      "jobs": 1,
+      "timeout": 180
+    },
+    {
+      "name": "concurrent",
+      "mib": 25,
+      "jobs": 3,
+      "timeout": 180
+    },
+    {
+      "name": "tail",
+      "mib": 25,
+      "jobs": 1,
+      "timeout": 300
+    },
+    {
+      "name": "repeat",
+      "mib": 25,
+      "jobs": 1,
+      "timeout": 180
+    }
+  ],
+  "modes": [
+    "one",
+    "fixed",
+    "adaptive"
+  ],
+  "parallel": 8,
+  "warmups": 2,
+  "pairs": 30,
+  "poll_ms": 50,
+  "bootstrap": 10000,
+  "seed": 777,
+  "control": {
+    "rows": 1000,
+    "active": 8,
+    "hz": 10,
+    "seconds": 600,
+    "barrier_timeout_s": 5
+  },
+  "soak": {
+    "warmup_s": 300,
+    "measured_s": 3600,
+    "lanes": 8,
+    "requests_per_lane": 4,
+    "mib": 64,
+    "kib_per_second_per_range": 64,
+    "poll_ms": 100
+  },
+  "gates": {
+    "errors": 0,
+    "receipt_p95_ms": 100,
+    "receipt_p99_ms": 250,
+    "age_p95_ms": 500,
+    "resident_mib": 256,
+    "payload_mib": 32,
+    "drift_mib": 16,
+    "pause_overlap": 0,
+    "crash_overlap_mib": 16,
+    "next_median": 1.1,
+    "next_p95": 1.2,
+    "tail_p95": 0.85,
+    "extra_body": 0.02,
+    "repeat_median": 1.05
+  }
+}

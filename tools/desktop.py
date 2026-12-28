@@ -5,6 +5,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 
 
 def run(*args):
@@ -16,6 +17,9 @@ print(platform.system(), platform.release(), platform.machine(),
 run("rustc", "-Vv")
 run("cargo", "fmt", "--all", "--", "--check")
 run("cargo", "clippy", "--workspace", "--all-targets", "--frozen", "--", "-D", "warnings")
+run("cargo", "clippy", "--frozen", "-p", "ve-lab", "--examples", "--features", "lab-metrics",
+    "--", "-D", "warnings")
+run(sys.executable, "-B", "lab/test_qualification.py")
 for features in ([], ["--no-default-features"]):
     run("cargo", "build", "--workspace", "--frozen", *features)
     tests = subprocess.run(["cargo", "test", "--workspace", "--frozen", *features],
@@ -36,3 +40,5 @@ cli = "target/debug/voodoo" + (".exe" if sys.platform == "win32" else "")
 run(sys.executable, "-B", "lab/resume.py", cli)
 
 run(sys.executable, "-B", "lab/ranges.py", cli)
+with tempfile.TemporaryDirectory() as work:
+    run(sys.executable, "-B", "lab/qualify.py", cli, str(Path(work)/"smoke.csv"), "--smoke")
