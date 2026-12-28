@@ -14,6 +14,32 @@ from report_http import load, paired, rank, summarize, validate
 
 
 class Qualification(unittest.TestCase):
+    def test_published_series(self):
+        root = Path(__file__).resolve().parents[1]/"docs"/"http"
+        for name, system, failures, splits in [
+            ("windows", "win32", 0, 7),
+            ("ubuntu-wsl-first", "linux", 13, None),
+            ("ubuntu-wsl", "linux", 0, 0),
+        ]:
+            with self.subTest(name=name):
+                platform, _, rows = load(root/(name+".csv"))
+                self.assertEqual(platform, system)
+                self.assertEqual(len(rows), 384)
+                self.assertEqual(sum(r["result"] != "ok" for r in rows), failures)
+                if failures:
+                    for p in PLAN["profiles"]:
+                        self.assertEqual(summarize(rows, p)["comparison"], "blocked")
+                else:
+                    tail = [r for r in rows if r["profile"] == "tail" and r["mode"] == "adaptive"
+                            and int(r["round"]) >= 0]
+                    self.assertEqual(sum(r["requests"] > 9 for r in tail), splits)
+        samples = json.loads((root/"overlaps.json").read_text())
+        for key, p95, total in [("windows", 394834, 6192601), ("ubuntu_wsl", 418041, 6796895)]:
+            clean, *crashes = samples[key]
+            self.assertEqual((clean, len(crashes), rank(crashes, .95), sum(crashes)),
+                             (0, 30, p95, total))
+            self.assertLessEqual(max(crashes), PLAN["gates"]["crash_overlap_mib"] * MIB)
+
     def test_schedule(self):
         slots = list(schedule())
         profiles = PLAN["profiles"]
