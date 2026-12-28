@@ -1,5 +1,5 @@
 [workspace]
-members = ["engine", "lab"]
+members = ["engine", "lab", "android-probe"]
 resolver = "3"
 
 [workspace.package]
