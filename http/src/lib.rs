@@ -3,7 +3,7 @@ mod direct;
 mod policy;
 mod transfer;
 use direct::{Deadline, Direct};
-pub use transfer::{Hints, MAX_BODY};
+pub use transfer::{Hints, MAX_BODY, Segment, Span};
 #[cfg(test)]
 mod tests;
 use policy::{Policy, name, parse};
@@ -33,6 +33,11 @@ pub enum Error {
     RedirectLimit,
     Credentials,
     Changed,
+    RangeIgnored,
+    Unsatisfied(Option<u64>),
+    Temporary(Option<u64>),
+    Cooling(u64),
+    Truncated,
     Sink,
     Limit,
     Canceled,
@@ -179,9 +184,20 @@ impl Client {
     fn get_until(
         &mut self,
         input: &str,
-        mut request: Request<'_>,
+        request: Request<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Response<'_>> {
+        self.get_bounded(input, request, None, stop, &mut |_| Ok(()))
+    }
+
+    fn get_bounded(
+        &mut self,
+        input: &str,
+        mut request: Request<'_>,
+        end: Option<u64>,
+        stop: &dyn Fn() -> bool,
+        origin: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<Response<'static>> {
         let mut url = parse(input, None)?;
         #[cfg(test)]
         if request
@@ -207,6 +223,7 @@ impl Client {
             if stop() || (self.cancel)() {
                 return Err(Error::Canceled);
             }
+            origin(&url.origin().ascii_serialization())?;
             let dest = self
                 .policy
                 .approve(&url, |h, p| self.network.lookup(h, p))?;
@@ -250,7 +267,12 @@ impl Client {
                 write!(&mut *head, "Authorization: {v}\r\n").map_err(|_| Error::Protocol)?;
             }
             if let Some(offset) = request.range {
-                write!(&mut *head, "Range: bytes={offset}-\r\n").map_err(|_| Error::Protocol)?;
+                write!(
+                    &mut *head,
+                    "Range: bytes={offset}-{}\r\n",
+                    end.map(|x| (x - 1).to_string()).unwrap_or_default()
+                )
+                .map_err(|_| Error::Protocol)?;
             }
             if let Some(v) = request.if_range {
                 write!(&mut *head, "If-Range: {v}\r\n").map_err(|_| Error::Protocol)?;

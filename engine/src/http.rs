@@ -1,5 +1,35 @@
 //! Blocking HTTP adapter for one idle engine owner. No source URL is persisted.
 mod names;
+mod progress;
+mod retry;
+use crate::store::Store;
+use progress::{Progress, Writer};
+use retry::Budget;
+use ve_http::Span;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    #[default]
+    Resume,
+    Retry,
+    RestartFromZero,
+    Redownload,
+}
+#[derive(Clone, Copy)]
+pub struct Policy {
+    pub action: Action,
+    pub retries: u8,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            action: Action::Resume,
+            retries: 4,
+        }
+    }
+}
+type Outcome<T> = std::result::Result<T, Failure>;
+
 use crate::{
     platform::{Dir, identity},
     queue::Identity,
@@ -20,6 +50,8 @@ pub enum Failure {
     Engine(Error),
     Transport(TransportError),
     Interrupted,
+    NeedsSource,
+    RestartRequired,
 }
 impl From<Error> for Failure {
     fn from(v: Error) -> Self {
@@ -60,6 +92,8 @@ pub(crate) struct Record {
     expected: Option<[u8; 32]>,
     digest: Option<[u8; 32]>,
     private: bool,
+    #[serde(default)]
+    progress: Progress,
 }
 fn verify(file: &mut File, record: &Record) -> Result<()> {
     if identity(file)? != record.file || file.metadata()?.len() != record.view.bytes {
@@ -88,14 +122,30 @@ impl Engine {
             .collect())
     }
 
-    /// The caller can stop between writes. Resume replays a fresh response from byte zero
-    /// and compares the entire existing prefix before extending it.
     pub fn download_http(
         &mut self,
         client: &mut Client,
         request: Download<'_>,
         stop: impl Fn() -> bool,
-    ) -> std::result::Result<Status, Failure> {
+    ) -> Outcome<Status> {
+        self.transfer_http(client, request, Policy::default(), stop)
+    }
+
+    /// The source must be supplied again on every call. A restart rotates the
+    /// stage identity and never truncates the previous generation.
+    pub fn transfer_http(
+        &mut self,
+        client: &mut Client,
+        request: Download<'_>,
+        policy: Policy,
+        stop: impl Fn() -> bool,
+    ) -> Outcome<Status> {
+        if request.source.is_empty() {
+            return Err(Failure::NeedsSource);
+        }
+        if policy.retries > 4 || (request.resume.is_none() && policy.action != Action::Resume) {
+            return Err(Error::InvalidInput.into());
+        }
         Client::validate(request.source).map_err(Failure::Transport)?;
         if stop() {
             return Err(Failure::Interrupted);
@@ -105,7 +155,7 @@ impl Engine {
             .into_iter()
             .chain(self.http_rate_cap())
             .min();
-        let store = self.http_store()?;
+        let (store, held) = self.http_admission(policy.action == Action::Redownload)?;
         if request.bytes_per_second == Some(0) {
             return Err(Error::InvalidInput.into());
         }
@@ -119,43 +169,81 @@ impl Engine {
         }
         let list = store.http_list()?;
         let new_id = list.len() as u64 + 1;
-        let mut record = if let Some(id) = request.resume {
+
+        let previous = if let Some(id) = request.resume {
             let r = list
                 .into_iter()
                 .find(|r| r.view.id == id)
                 .ok_or(Error::InvalidInput)?;
-            if r.root != root_id
-                || request.expected.is_some_and(|e| Some(e) != r.expected)
-                || (r.private && !request.private)
+            if r.root != root_id || (r.private && !request.private) {
+                return Err(Error::Identity.into());
+            }
+            if policy.action == Action::Redownload {
+                if r.view.phase != Phase::Completed {
+                    return Err(Error::InvalidTransition.into());
+                }
+            } else if r.view.phase == Phase::Completed {
+                return Err(Error::AlreadyCompleted.into());
+            }
+            if policy.action == Action::RestartFromZero && r.view.phase == Phase::Publishing {
+                return Err(Error::RecoveryConflict.into());
+            }
+            if !matches!(policy.action, Action::RestartFromZero | Action::Redownload)
+                && request.expected.is_some_and(|e| Some(e) != r.expected)
             {
                 return Err(Error::Identity.into());
             }
-            if r.view.phase == Phase::Completed {
-                return Err(Error::AlreadyCompleted.into());
-            }
-            r
+            Some(r)
         } else {
-            let key = Id::new()?;
-            let payload = root.file(&part(key), true, true)?;
-            root.sync()?;
-            let r = Record {
-                view: Status {
-                    id: new_id,
-                    phase: Phase::Paused,
-                    bytes: 0,
-                    name: None,
-                    verified: false,
-                },
-                root: root_id,
-                key,
-                file: identity(&payload)?,
-                expected: request.expected,
-                digest: None,
-                private: request.private,
-            };
-            store.http_save(&r)?;
-            r
+            None
         };
+        let mut record = match (previous, policy.action) {
+            (Some(r), Action::Resume | Action::Retry) => r,
+            (prev, action) => {
+                let key = Id::new()?;
+                let payload = root.file(&part(key), true, true)?;
+                root.sync()?;
+                let mut progress = Progress {
+                    source: Some(fingerprint(key, request.source)),
+                    ..Default::default()
+                };
+                if action == Action::Redownload && request.stem.is_none() {
+                    progress.name = prev.as_ref().and_then(|r| r.view.name.clone());
+                }
+                let r = Record {
+                    view: Status {
+                        id: if action == Action::RestartFromZero {
+                            request.resume.ok_or(Error::InvalidInput)?
+                        } else {
+                            new_id
+                        },
+                        phase: Phase::Paused,
+                        bytes: 0,
+                        name: None,
+                        verified: false,
+                    },
+                    key,
+                    root: root_id,
+                    file: identity(&payload)?,
+                    expected: request.expected.or_else(|| prev.and_then(|r| r.expected)),
+                    digest: None,
+                    private: request.private,
+                    progress,
+                };
+                store.http_save(&r)?;
+                r
+            }
+        };
+        if held {
+            return Ok(record.view);
+        }
+        if record
+            .progress
+            .source
+            .is_some_and(|v| v != fingerprint(record.key, request.source))
+        {
+            return Err(Failure::Transport(TransportError::Changed));
+        }
         let stage = part(record.key);
         if record.view.phase == Phase::Publishing {
             let name = record.view.name.as_ref().ok_or(Error::RecoveryConflict)?;
@@ -175,71 +263,69 @@ impl Engine {
         if identity(&file)? != record.file {
             return Err(Error::Identity.into());
         }
-        let prefix = file.metadata()?.len();
-        if prefix < record.view.bytes {
-            return Err(Error::RecoveryConflict.into());
+
+        if record.view.phase == Phase::Blocked || record.progress.source.is_none() {
+            return Err(Failure::RestartRequired);
         }
-        let mut bytes = 0;
-        let mut digest = Sha256::new();
-        let start = Instant::now();
-        let mut local = None;
-        let result =
-            client.receive_until(request.source, record.expected.is_some(), &stop, |block| {
-                let mut accept = || -> std::result::Result<(), Failure> {
-                    let end = bytes + block.len() as u64;
-                    if end > ve_http::MAX_BODY {
-                        return Err(Failure::Transport(TransportError::Limit));
-                    }
-                    if let Some(rate) = rate {
-                        let wait = Duration::from_secs_f64(end as f64 / rate as f64);
-                        while start.elapsed() < wait && !stop() {
-                            std::thread::sleep(Duration::from_millis(10))
-                        }
-                    }
-                    if stop() {
-                        return Err(Failure::Interrupted);
-                    }
-                    let check = prefix.saturating_sub(bytes).min(block.len() as u64) as usize;
-                    if check > 0 {
-                        let mut old = vec![0; check];
-                        file.read_exact(&mut old)?;
-                        if old != block[..check] {
-                            return Err(Error::Identity.into());
-                        }
-                    }
-                    file.write_all(&block[check..])?;
-                    digest.update(block);
-                    bytes = end;
-                    Ok(())
-                };
-                accept().map_err(|e| {
-                    local = Some(e);
-                    TransportError::Sink
-                })
-            });
-        file.sync_all()?;
-        record.view.bytes = file.metadata()?.len();
-        record.view.phase = Phase::Paused;
-        record.view.name = None;
-        record.view.verified = false;
-        store.http_save(&record)?;
+        record.progress.verify(&mut file, record.view.bytes)?;
+        let already_sealed = record.progress.sealed;
+        if !already_sealed {
+            let mut session = Session {
+                store,
+                request: &request,
+                stop: &stop,
+                rate,
+                start: Instant::now(),
+                received: 0,
+            };
+            if let Err(e) = session.receive(client, &mut record, &mut file, policy.retries) {
+                if matches!(
+                    e,
+                    Failure::Transport(
+                        TransportError::Changed
+                            | TransportError::RangeIgnored
+                            | TransportError::Unsatisfied(_)
+                            | TransportError::Protocol
+                    ) | Failure::RestartRequired
+                ) {
+                    record.view.phase = Phase::Blocked;
+                    store.http_save(&record)?;
+                }
+                return Err(e);
+            }
+        }
         if stop() {
             return Err(Failure::Interrupted);
         }
-        let hints = result.map_err(|e| local.unwrap_or(Failure::Transport(e)))?;
-        if bytes != record.view.bytes {
-            return Err(Error::Identity.into());
+        record.progress.verify(&mut file, record.view.bytes)?;
+        if !record.progress.sealed
+            || record.progress.first_hole().is_some()
+            || file.metadata()?.len() != record.view.bytes
+        {
+            return Err(Error::RecoveryConflict.into());
         }
+        file.rewind()?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
         let sum: [u8; 32] = digest.finalize().into();
         if record.expected.is_some_and(|x| x != sum) {
+            record.view.phase = Phase::Blocked;
+            store.http_save(&record)?;
             return Err(Error::HashMismatch.into());
         }
         record.digest = Some(sum);
         drop(file);
         let name = names::choose(
-            hints,
-            request.stem,
-            request.private || request.source.contains('?'),
+            ve_http::Hints {
+                component: String::new(),
+                disposition: None,
+            },
+            if already_sealed {
+                request.stem.or(record.progress.name.as_deref())
+            } else {
+                record.progress.name.as_deref()
+            },
+            true,
         )?;
         for n in 0..=u8::MAX {
             let candidate = numbered(&name, false, n)?;
@@ -282,6 +368,147 @@ fn part(key: Id) -> String {
     format!(".ve-{}.part", key.hex())
 }
 
+fn fingerprint(key: Id, source: &str) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(key.0)
+        .chain_update(b"GET identity anonymous v1")
+        .chain_update(source)
+        .finalize()
+        .into()
+}
+struct Session<'a> {
+    store: &'a Store,
+    request: &'a Download<'a>,
+    stop: &'a dyn Fn() -> bool,
+    rate: Option<u64>,
+    start: Instant,
+    received: u64,
+}
+impl Session<'_> {
+    fn throttle(&mut self, n: usize) -> Outcome<()> {
+        self.received += n as u64;
+        if let Some(rate) = self.rate {
+            let wait = Duration::from_secs_f64(self.received as f64 / rate as f64);
+            while self.start.elapsed() < wait && !(self.stop)() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if (self.stop)() {
+            return Err(Failure::Interrupted);
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        client: &mut Client,
+        r: &mut Record,
+        file: &mut File,
+        retries: u8,
+    ) -> Outcome<()> {
+        let mut budget = Budget {
+            store: self.store,
+            origin: [0; 32],
+            spent: 0,
+            limit: retries,
+        };
+        for _ in 0..16 {
+            if (self.stop)() {
+                return Err(Failure::Interrupted);
+            }
+            let mut start = 0;
+            let span = if r.view.bytes > 0 {
+                let (lo, hi) = r.progress.first_hole().ok_or(Failure::RestartRequired)?;
+                start = lo;
+                Some(Span {
+                    start,
+                    end: hi,
+                    total: r.progress.total.ok_or(Failure::RestartRequired)?,
+                    tag: r
+                        .progress
+                        .validator
+                        .as_deref()
+                        .ok_or(Failure::RestartRequired)?,
+                })
+            } else {
+                None
+            };
+            let segment = match client.segment(
+                self.request.source,
+                r.expected.is_some(),
+                span,
+                self.stop,
+                |origin| budget.admit(origin),
+            ) {
+                Ok(segment) => segment,
+                Err(e) => {
+                    budget.retry(e, self.stop)?;
+                    continue;
+                }
+            };
+            if r.view.bytes == 0 {
+                // Only clear uncommitted crash residue after accepting fresh headers.
+                file.set_len(0)?;
+                r.progress.total = segment.total;
+                r.progress.validator = segment.validator.clone();
+                if r.progress.name.is_none() {
+                    r.progress.name = Some(names::choose(
+                        segment.hints.clone(),
+                        self.request.stem,
+                        r.private || self.request.source.contains('?'),
+                    )?);
+                }
+                self.store.http_save(r)?;
+            }
+            let end = segment.end;
+            let mut writer = Writer::new(start);
+            let mut local = None;
+            let result = segment.copy(self.stop, |block| {
+                self.throttle(block.len())
+                    .and_then(|_| {
+                        writer
+                            .push(self.store, r, file, block)
+                            .map_err(Failure::from)
+                    })
+                    .map_err(|e| {
+                        local = Some(e);
+                        TransportError::Sink
+                    })
+            });
+            if result.is_ok() {
+                let total = *r.progress.total.get_or_insert(writer.cursor);
+                r.progress.sealed = r.view.bytes + (writer.cursor - start) == total;
+            }
+            if result.is_ok()
+                || (end != Some(writer.cursor)
+                    && !matches!(
+                        result,
+                        Err(TransportError::Protocol | TransportError::Limit)
+                    ))
+            {
+                writer.commit(self.store, r, file)?;
+            }
+            if (self.stop)() {
+                return Err(Failure::Interrupted);
+            }
+            if let Some(e) = local {
+                return Err(e);
+            }
+            if let Err(e) = result {
+                budget.retry(e, self.stop)?;
+                continue;
+            }
+
+            if r.progress.first_hole().is_none() {
+                file.sync_all()?;
+                r.progress.sealed = true;
+                self.store.http_save(r)?;
+                return Ok(());
+            }
+        }
+        Err(Failure::Transport(TransportError::Limit))
+    }
+}
 #[test]
 fn http09_recover_intent_locally_and_reject_same_identity_mutation() {
     let work = tempfile::tempdir().unwrap();
@@ -309,6 +536,7 @@ fn http09_recover_intent_locally_and_reject_same_identity_mutation() {
         expected: Some(sum),
         digest: Some(sum),
         private: false,
+        progress: Progress::default(),
     };
     let engine = profile();
     engine.http_list().unwrap();
@@ -352,4 +580,90 @@ fn http09_recover_intent_locally_and_reject_same_identity_mutation() {
     assert!(published.verified);
     assert_eq!(std::fs::read(&p).unwrap(), b"good");
     assert_eq!(profile().http_list().unwrap()[0].name, published.name);
+}
+
+#[test]
+fn api08_held_redownload_allocates_distinct_paused_work_without_network() {
+    let work = tempfile::tempdir().unwrap();
+    let mut engine = Engine::http_open(&work.path().join("profile"), Config::default()).unwrap();
+    let root = Dir::profile(work.path()).unwrap();
+    let key = Id::new().unwrap();
+    let file = root.file("done", true, true).unwrap();
+    let store = engine.http_store().unwrap();
+    store.http_list().unwrap();
+    store
+        .http_save(&Record {
+            view: Status {
+                id: 1,
+                phase: Phase::Completed,
+                bytes: 0,
+                name: Some("done".into()),
+                verified: false,
+            },
+            root: root.id().unwrap(),
+            file: identity(&file).unwrap(),
+            key,
+            expected: None,
+            digest: Some(Sha256::digest([]).into()),
+            private: true,
+            progress: Progress::default(),
+        })
+        .unwrap();
+    engine
+        .submit(Envelope::new(Command::PauseAll).unwrap())
+        .unwrap();
+    let mut repeat = |source| {
+        engine.transfer_http(
+            &mut Client::loopback(1).unwrap(),
+            Download {
+                source,
+                directory: work.path(),
+                stem: None,
+                expected: None,
+                conflict: Conflict::KeepBoth,
+                resume: Some(1),
+                private: true,
+                bytes_per_second: None,
+            },
+            Policy {
+                action: Action::Redownload,
+                ..Default::default()
+            },
+            || false,
+        )
+    };
+    assert_eq!(repeat("").unwrap_err(), Failure::NeedsSource);
+    let status = repeat("https://a.test/done").unwrap();
+    assert_eq!((status.id, status.phase), (2, Phase::Paused));
+    engine
+        .submit(Envelope::new(Command::ResumeAll).unwrap())
+        .unwrap();
+    assert_eq!(engine.http_list().unwrap()[0].phase, Phase::Completed);
+}
+#[test]
+fn http06_transient_budget_is_shared_and_never_extends_on_permanent_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::http_open(&temp.path().join("profile"), Config::default()).unwrap();
+    let store = engine.http_store().unwrap();
+    for (i, error) in [
+        TransportError::Connection,
+        TransportError::Timeout,
+        TransportError::Dns,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut budget = Budget {
+            store,
+            origin: [i as u8; 32],
+            spent: 1,
+            limit: 1,
+        };
+        assert_eq!(
+            budget.retry(error, &|| false),
+            Err(Failure::Transport(error))
+        );
+        assert!(store.http_until(budget.origin, None).unwrap() > 0);
+        assert_eq!(budget.spent, 1);
+    }
 }

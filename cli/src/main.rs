@@ -33,9 +33,9 @@ enum Collision {
     after_help = "Examples:\n  voodoo https://example.org/archive.zip -d .\n  voodoo --http --checksum <SHA256>\n  voodoo list\n  voodoo resume 1 --http\n  voodoo batch --json\n  voodoo --help http\n  voodoo --help torrent\n  voodoo --version"
 )]
 struct Options {
-    /// Public HTTP(S) URL without a query, list, resume or batch
+    /// Public URL without a query, list, resume, retry, restart, redownload or batch
     command: Option<String>,
-    /// Numeric task ID for resume
+    /// Task ID for resume, retry, restart (new partial file) or redownload (new ID)
     id: Option<u64>,
     /// Read a private URL from standard input without echo
     #[arg(long)]
@@ -54,6 +54,9 @@ struct Options {
     checksum: Option<String>,
     #[arg(long, value_enum)]
     conflict: Option<Collision>,
+    /// Maximum automatic retries on transient failures (0 to 4)
+    #[arg(long,value_parser=clap::value_parser!(u8).range(0..=4))]
+    retries: Option<u8>,
     /// Upper bound per transfer (this version uses one stream)
     #[arg(short='x',long,value_parser=clap::value_parser!(u32).range(1..))]
     connections: Option<u32>,
@@ -108,6 +111,8 @@ fn failure(e: Failure) -> Fail {
     match e {
         Failure::Engine(e) => engine_error(e),
         Failure::Interrupted => INTERRUPT,
+        Failure::NeedsSource => (2, "NeedsSource"),
+        Failure::RestartRequired => (3, "RestartRequired"),
         Failure::Transport(e) => match e {
             TransportError::InvalidUrl | TransportError::Credentials => INVALID,
             TransportError::Unsupported => UNSUPPORTED,
@@ -115,6 +120,9 @@ fn failure(e: Failure) -> Fail {
             TransportError::Tls => (3, "Tls"),
             TransportError::Downgrade => (3, "Downgrade"),
             TransportError::Timeout => (3, "Timeout"),
+            TransportError::Cooling(_) => (3, "OriginCooling"),
+            TransportError::RangeIgnored => (3, "RangeIgnored"),
+            TransportError::Unsatisfied(_) => (3, "RangeUnsatisfied"),
             TransportError::Changed => (3, "RepresentationChanged"),
             TransportError::Protocol => (3, "Protocol"),
             _ => (3, "Transport"),
@@ -194,10 +202,32 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
         private: opts.http,
         bytes_per_second: opts.limit_rate,
     };
-    let result = engine.download_http(&mut client, request, stopped);
+    let action = match opts.command.as_deref() {
+        Some("restart") => Action::RestartFromZero,
+        Some("redownload") => Action::Redownload,
+        Some("retry") => Action::Retry,
+        _ => Action::Resume,
+    };
+    let result = engine.transfer_http(
+        &mut client,
+        request,
+        Policy {
+            action,
+            retries: opts.retries.unwrap_or(4),
+        },
+        stopped,
+    );
+    if let Err(Failure::Transport(TransportError::Cooling(until))) = &result {
+        if opts.json {
+            emit(&json!({"event":"waiting","retry_after_unix_ms":until}))?;
+        } else {
+            eprintln!("Earliest retry at Unix time {until} ms.");
+        }
+    }
     if matches!(result, Err(Failure::Engine(Error::ExistingTarget))) {
         let id = opts
             .id
+            .filter(|_| action != Action::Redownload)
             .or_else(|| engine.http_list().ok()?.last().map(|t| t.id));
         if opts.json {
             emit(&json!({"event":"blocked","id":id,"reason":"Conflict"}))?;
@@ -262,7 +292,8 @@ fn batch(engine: &mut Engine, port: Option<u16>) -> Result<()> {
                         && b.limit_rate.is_none()
                         && b.conflict.is_none() => {}
                 "get" if b.id.is_none() && !source.is_empty() => {}
-                "resume" if b.id.is_some_and(|id| id != 0) && !source.is_empty() => {}
+                "resume" | "restart" | "retry" | "redownload"
+                    if b.id.is_some_and(|id| id != 0) && !source.is_empty() => {}
                 _ => return Err(INVALID),
             }
             let opts = Options {
@@ -355,14 +386,17 @@ fn run(args: Vec<String>) -> Result<()> {
                 || opts.limit_rate.is_some()
                 || opts.conflict.is_some()
                 || opts.connections.is_some()
-                || opts.jobs.is_some() =>
+                || opts.jobs.is_some()
+                || opts.retries.is_some() =>
         {
             return Err(INVALID);
         }
         Some("list" | "batch") => Zeroizing::new(String::new()),
-        Some("resume") if opts.id.is_some_and(|id| id != 0) => {
+        Some("resume" | "retry" | "restart" | "redownload")
+            if opts.id.is_some_and(|id| id != 0) =>
+        {
             opts.http = true;
-            input()?
+            input().map_err(|_| (2, "NeedsSource"))?
         }
         None if opts.http && opts.id.is_none() => input()?,
         Some(value) if !opts.http && opts.id.is_none() => {

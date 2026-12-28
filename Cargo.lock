@@ -1205,18 +1205,19 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "ve-android-probe"
-version = "0.2.0-alpha.1"
+version = "0.3.0-alpha.1"
 dependencies = [
  "voodoo-engine",
 ]
 
 [[package]]
 name = "ve-http"
-version = "0.2.0-alpha.1"
+version = "0.3.0-alpha.1"
 dependencies = [
  "httparse",
  "rcgen",
  "rustls",
+ "time",
  "url",
  "webpki-roots",
  "zeroize",
@@ -1224,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "ve-lab"
-version = "0.2.0-alpha.1"
+version = "0.3.0-alpha.1"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -1242,7 +1243,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voodoo"
-version = "0.2.0-alpha.1"
+version = "0.3.0-alpha.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -1256,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "voodoo-engine"
-version = "0.2.0-alpha.1"
+version = "0.3.0-alpha.1"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
