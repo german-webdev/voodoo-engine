@@ -2,7 +2,7 @@
 
 Refs #<issue>
 
-Describe the observable change and its scope.
+Describe the observable change and its scope. Match the PR milestone to the linked issue.
 
 ## Evidence
 
@@ -18,7 +18,7 @@ Describe the observable change and its scope.
 
 ## Review
 
-Record any independent review required after CI and the outstanding findings. Leave merging to a maintainer.
+Record any independent review required after CI and the outstanding findings. Leave merging to the repository owner.
 
 ## Release note
 
