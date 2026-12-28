@@ -20,10 +20,29 @@ pub(super) struct Progress {
     pub validator: Option<String>,
     pub(super) extents: Vec<Extent>,
     pub sealed: bool,
+    #[serde(default)]
+    pub ranged: bool,
     pub name: Option<String>,
 }
 
 impl Progress {
+    pub fn holes(&self) -> Vec<std::ops::Range<u64>> {
+        let mut start = 0;
+        let mut gaps = Vec::new();
+        for part in &self.extents {
+            if start < part.lo {
+                gaps.push(start..part.lo);
+            }
+            start = part.hi;
+        }
+        if let Some(total) = self.total
+            && start < total
+        {
+            gaps.push(start..total);
+        }
+        gaps
+    }
+
     pub fn first_hole(&self) -> Option<(u64, u64)> {
         let total = self.total?;
         let mut start = 0;

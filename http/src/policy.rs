@@ -76,6 +76,7 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Policy {
     Public,
     Loopback(u16),

@@ -155,6 +155,23 @@ impl Client {
     pub fn validate(source: &str) -> Result<()> {
         parse(source, None).map(drop)
     }
+    pub fn origin(input: &str) -> Result<String> {
+        Ok(parse(input, None)?.origin().ascii_serialization())
+    }
+
+    /// Construct single-use workers with the caller's exact address policy, trust
+    /// roots and cancellation signal. No socket or TLS state crosses threads.
+    pub fn worker_factory(&self) -> impl Fn() -> Client + Send + Sync + use<> {
+        let policy = self.policy;
+        let cancel = self.cancel;
+        let roots = self.roots.clone();
+        move || Client {
+            policy,
+            cancel,
+            network: Box::new(Direct),
+            roots: roots.clone(),
+        }
+    }
     pub fn public() -> Self {
         Self {
             policy: Policy::Public,
@@ -238,11 +255,12 @@ impl Client {
                 return Err(Error::Canceled);
             }
             let mut io: Stream = if url.scheme() == "https" {
-                let tls = ClientConfig::builder_with_provider(provider())
+                let mut tls = ClientConfig::builder_with_provider(provider())
                     .with_safe_default_protocol_versions()
                     .map_err(|_| Error::Tls)?
                     .with_root_certificates(self.roots.clone())
                     .with_no_client_auth();
+                tls.alpn_protocols = vec![b"http/1.1".to_vec()];
                 let mut stream = StreamOwned::new(
                     ClientConnection::new(Arc::new(tls), tls_name).map_err(|_| Error::Tls)?,
                     tcp,

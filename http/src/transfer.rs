@@ -140,6 +140,9 @@ pub struct Segment<'a> {
     chunked: bool,
 }
 impl Segment<'_> {
+    pub fn partial(&self) -> bool {
+        self.response.status == 206
+    }
     /// Success confirms framing, including the final chunk and exact range length.
     pub fn copy(
         mut self,

@@ -94,7 +94,7 @@ def run(exe, work, endpoint):
     for scheme in ["magnet", "ftp", "sftp", "hls", "dash", "unknown"]:
         out = invoke(scheme + "://synthetic.test/path", "--json", code=2, machine=True)
         check(out[0]["reason"] == "Unsupported", "EXT-01")
-    for args in [["--typo"], ["--http", base], [base, "-x", "0"], [base, "-o", "../escape"],
+    for args in [["--typo"], ["--http", base], [base, "-x", "0"], [base, "-x", "17"], [base, "-o", "../escape"],
                  [base + "/private?marker"], [base, "--checksum", "aa"]]:
         invoke(*args, code=2)
     check(not profile.exists() and not calls, "invalid input side effects")

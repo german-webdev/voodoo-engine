@@ -37,6 +37,7 @@ struct Trace {
     lookups: Vec<String>,
     peers: Vec<SocketAddr>,
     requests: Vec<String>,
+    protocols: Vec<Option<Vec<u8>>>,
 }
 type Log = Rc<RefCell<Trace>>;
 
@@ -95,6 +96,10 @@ impl Write for Peer {
                 .requests
                 .push(String::from_utf8(std::mem::take(&mut self.request)).unwrap());
             if let Some(tls) = self.tls.as_mut() {
+                self.trace
+                    .borrow_mut()
+                    .protocols
+                    .push(tls.alpn_protocol().map(Vec::from));
                 tls.writer().write_all(self.reply.as_bytes())?;
             } else {
                 self.pending.extend(self.reply.bytes());
@@ -483,4 +488,28 @@ fn ext01_https_playlist_remains_a_file() {
         .unwrap();
     assert_eq!(data, playlist.as_bytes());
     assert_eq!(t.borrow().requests.len(), 1);
+}
+
+#[test]
+fn http10_alpn_only_advertises_http11() {
+    for offered in [vec!["http/1.1"], vec!["h2"], vec!["h2", "http/1.1"]] {
+        let (roots, mut tls) = certificates("a.example.test", false);
+        Arc::get_mut(&mut tls).unwrap().alpn_protocols = offered
+            .iter()
+            .map(|name| name.as_bytes().to_vec())
+            .collect();
+        let (mut client, log) = setup(&[OK], Some(tls));
+        client.roots = roots;
+        let result = client.receive("https://a.example.test/file", false, |_| Ok(()));
+        let trace = log.borrow();
+        assert_eq!(trace.peers.len(), 1);
+        if offered.contains(&"http/1.1") {
+            assert!(result.is_ok());
+            assert_eq!(trace.protocols, [Some(b"http/1.1".to_vec())]);
+            assert_eq!(trace.requests.len(), 1);
+        } else {
+            assert!(matches!(result, Err(Error::Tls)));
+            assert!(trace.requests.is_empty());
+        }
+    }
 }
