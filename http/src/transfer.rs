@@ -1,6 +1,7 @@
 //! Single-stream transfers with bounded continuations. The sink is staging only.
 use super::*;
 
+pub const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
 pub struct Hints {
     pub disposition: Option<Vec<u8>>,
     pub component: String,
@@ -88,7 +89,7 @@ fn copy_body(
             }
             if total
                 .checked_add(size)
-                .is_none_or(|n| len.is_some_and(|l| n > l))
+                .is_none_or(|n| n > MAX_BODY || len.is_some_and(|l| n > l))
             {
                 return Err(Error::Protocol);
             }
@@ -131,6 +132,15 @@ impl Client {
         &mut self,
         input: &str,
         expected_digest: bool,
+        sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Hints> {
+        self.receive_until(input, expected_digest, &|| false, sink)
+    }
+    pub fn receive_until(
+        &mut self,
+        input: &str,
+        expected_digest: bool,
+        stop: &dyn Fn() -> bool,
         mut sink: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Hints> {
         let mut url = policy::parse(input, None)?;
@@ -145,8 +155,11 @@ impl Client {
                 #[cfg(test)]
                 authorization: None,
             };
-            let mut r = self.get(url.as_str(), req)?;
+            let mut r = self.get_until(url.as_str(), req, stop)?;
             let cl = field(&r, "content-length")?.map(number).transpose()?;
+            if cl.is_some_and(|n| n > MAX_BODY) {
+                return Err(Error::Limit);
+            }
             let te = field(&r, "transfer-encoding")?;
             if te.is_some_and(|v| !v.eq_ignore_ascii_case("chunked") || cl.is_some())
                 || field(&r, "content-encoding")?
@@ -166,6 +179,9 @@ impl Client {
                 }
                 206 if ranged && r.url == url && (cl.is_some() || te.is_some()) => {
                     let (end, total) = content_range(range.ok_or(Error::Protocol)?, offset)?;
+                    if total > MAX_BODY {
+                        return Err(Error::Limit);
+                    }
                     if cl.is_some_and(|v| v != end - offset) {
                         return Err(Error::Protocol);
                     }
@@ -187,12 +203,15 @@ impl Client {
                 _ => return Err(Error::Protocol),
             };
             let _ = hints.get_or_insert_with(|| Hints {
-                component: r.url.path().rsplit('/').next().unwrap_or("").to_string(),
-                disposition: r
-                    .header("content-disposition")
-                    .ok()
-                    .flatten()
-                    .map(Vec::from),
+                component: url.path().rsplit('/').next().unwrap_or("").to_string(),
+                disposition: if r.url == url {
+                    r.header("content-disposition")
+                        .ok()
+                        .flatten()
+                        .map(Vec::from)
+                } else {
+                    None
+                },
             });
             url = r.url.clone();
             let chunked = te.is_some();

@@ -14,13 +14,14 @@ use std::{
 pub(super) struct Direct;
 
 #[derive(Clone)]
-pub(super) struct Deadline(Rc<Cell<Option<Instant>>>);
+pub(super) struct Deadline(Rc<Cell<Option<Instant>>>, fn() -> bool);
 
 impl Deadline {
-    pub fn new() -> Self {
-        Self(Rc::new(Cell::new(Some(
-            Instant::now() + Duration::from_secs(20),
-        ))))
+    pub fn new(cancel: fn() -> bool) -> Self {
+        Self(
+            Rc::new(Cell::new(Some(Instant::now() + Duration::from_secs(20)))),
+            cancel,
+        )
     }
 
     pub fn headers_complete(&self) {
@@ -28,7 +29,10 @@ impl Deadline {
     }
 
     fn remaining(&self) -> io::Result<Duration> {
-        let idle = Duration::from_secs(15);
+        if (self.1)() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let idle = Duration::from_secs(5);
         match self.0.get() {
             None => Ok(idle),
             Some(end) => end
@@ -82,11 +86,11 @@ impl Network for Direct {
                 let _ = tx.send(policy::resolve(&host, port));
             })
             .map_err(|_| Error::Dns)?;
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(Duration::from_secs(5))
             .map_err(|_| Error::Timeout)?
     }
     fn connect(&mut self, address: SocketAddr, deadline: Deadline) -> Result<Stream> {
-        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(10))
+        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .map_err(|e| transport_error(e, Error::Connection))?;
         if socket.peer_addr().map_err(|_| Error::Connection)? != address {
             return Err(Error::DeniedAddress);
@@ -97,13 +101,14 @@ impl Network for Direct {
 
 #[test]
 fn absolute_header_budget_does_not_reset_on_activity() {
-    let deadline = Deadline(Rc::new(Cell::new(Some(
-        Instant::now() - Duration::from_secs(1),
-    ))));
+    let deadline = Deadline(
+        Rc::new(Cell::new(Some(Instant::now() - Duration::from_secs(1)))),
+        || false,
+    );
     assert_eq!(
         deadline.remaining().unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
     deadline.headers_complete();
-    assert_eq!(deadline.remaining().unwrap(), Duration::from_secs(15));
+    assert_eq!(deadline.remaining().unwrap(), Duration::from_secs(5));
 }

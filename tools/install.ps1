@@ -1,6 +1,31 @@
 # Run in a new Windows PowerShell process. Only this user's installation is affected.
 param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
+
+function Get-VoodooDigest([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '') }
+    finally { $stream.Dispose(); $algorithm.Dispose() }
+}
+
+function Set-VoodooFile([string]$From, [string]$To) {
+    if ([IO.File]::Exists($To)) {
+        $backup = "$To.$([Guid]::NewGuid()).old"
+        [IO.File]::Replace($From, $To, $backup)
+        Remove-Item -LiteralPath $backup
+    } else {
+        [IO.File]::Move($From, $To)
+    }
+}
+
+function Save-VoodooReceipt($State) {
+    $tmp = "$receipt.$([Guid]::NewGuid()).new"
+    [IO.File]::WriteAllText($tmp, ($State | ConvertTo-Json))
+    Set-VoodooFile $tmp $receipt
+}
+
 $root = Join-Path $env:LOCALAPPDATA 'VoodooEngine'
 $exe = Join-Path $root 'voodoo.exe'
 $receipt = Join-Path $root 'install.json'
@@ -17,7 +42,8 @@ foreach ($path in @($root, $exe, $receipt)) {
 }
 if ($owns) {
     $old = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
-    if ($old.program -ne 'voodoo' -or (Get-FileHash -LiteralPath $exe).Hash -ne $old.hash) {
+    $current = if ([IO.File]::Exists($exe)) { Get-VoodooDigest $exe }
+    if ($old.program -ne 'voodoo' -or ($current -and $current -ne $old.hash -and $current -ne $old.previous)) {
         throw 'Installed command changed. Resolve manually.'
     }
 }
@@ -28,12 +54,12 @@ if ($Uninstall) {
         if ($rest.Count -eq 0 -and $old.absent) { $key.DeleteValue('Path') }
         else { $key.SetValue('Path', ($rest -join ';'), $kind) }
     }
-    Remove-Item -LiteralPath $exe
+    if ($current) { Remove-Item -LiteralPath $exe }
     Remove-Item -LiteralPath $receipt
     if (!(Get-ChildItem -LiteralPath $root -Force)) { [IO.Directory]::Delete($root) }
 } else {
     $source = Join-Path $PSScriptRoot 'voodoo.exe'
-    $hash = (Get-FileHash -LiteralPath $source).Hash
+    $hash = Get-VoodooDigest $source
     foreach ($existing in Get-Command voodoo -All -ErrorAction SilentlyContinue) {
         if (!$owns -or $existing.Source -ne $exe) { throw "Command conflict at $($existing.Source)" }
     }
@@ -42,9 +68,16 @@ if ($Uninstall) {
         New-Item -ItemType Directory -Path $root | Out-Null
     }
     $added = $entries -notcontains $root
-    [IO.File]::Copy($source, $exe, $owns)
-    @{program='voodoo'; hash=$hash; added=($added -or $old.added); absent=($null -eq $raw -or $old.absent)} |
-        ConvertTo-Json | Set-Content -LiteralPath $receipt -Encoding ASCII
+    $state = @{program='voodoo'; hash=$hash; added=($added -or $old.added); absent=($null -eq $raw -or $old.absent)}
+    # Either binary is owned during an interrupted replacement. A retry resolves the receipt.
+    if ($current) { $state['previous'] = $current }
+    $staged = "$exe.$([Guid]::NewGuid()).new"
+    [IO.File]::Copy($source, $staged, $false)
+    if ((Get-VoodooDigest $staged) -ne $hash) { throw 'Copy verification failed' }
+    Save-VoodooReceipt $state
+    Set-VoodooFile $staged $exe
+    $state.Remove('previous')
+    Save-VoodooReceipt $state
     if ($added) {
         $next = if ($null -eq $raw) { $root } else { "$raw;$root" }
         $key.SetValue('Path', $next, $kind)

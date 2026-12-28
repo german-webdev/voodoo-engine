@@ -41,7 +41,11 @@ mod native {
                 FILE_SHARE_READ
             });
         if delete {
-            o.access_mode(DELETE | FILE_READ_ATTRIBUTES);
+            if dir {
+                o.access_mode(DELETE | FILE_READ_ATTRIBUTES);
+            } else {
+                o.access_mode(DELETE | FILE_GENERIC_READ).share_mode(0);
+            }
         }
     }
     pub fn path(_: &File, p: &Path) -> PathBuf {
@@ -295,8 +299,16 @@ impl Dir {
         self.rename("payload", tree, expected, root, name)
     }
     #[cfg(feature = "http")]
-    pub fn publish_part(&self, stage: &str, expected: Identity, name: &str) -> Result<()> {
-        self.rename(stage, false, expected, self, name)
+    pub fn publish_part(
+        &self,
+        stage: &str,
+        name: &str,
+        verify: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        let source = self.path.join(stage);
+        let mut file = checked_open(&source, false, false, false, true)?;
+        verify(&mut file)?;
+        native::rename(&file, &source, &self.path.join(name))
     }
     fn rename(
         &self,

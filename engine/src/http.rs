@@ -93,6 +93,14 @@ impl Engine {
         stop: impl Fn() -> bool,
     ) -> std::result::Result<Status, Failure> {
         Client::validate(request.source).map_err(Failure::Transport)?;
+        if stop() {
+            return Err(Failure::Interrupted);
+        }
+        let rate = request
+            .bytes_per_second
+            .into_iter()
+            .chain(self.http_rate_cap())
+            .min();
         let store = self.http_store()?;
         if request.bytes_per_second == Some(0) {
             return Err(Error::InvalidInput.into());
@@ -145,10 +153,14 @@ impl Engine {
             r
         };
         let stage = part(record.key);
-        if record.view.phase == Phase::Publishing && !root.exists(&stage)? {
+        if record.view.phase == Phase::Publishing {
             let name = record.view.name.as_ref().ok_or(Error::RecoveryConflict)?;
             validate_name(name)?;
-            verify(&mut root.file(name, false, false)?, &record)?;
+            match (root.exists(&stage)?, root.exists(name)?) {
+                (true, false) => root.publish_part(&stage, name, |f| verify(f, &record))?,
+                (false, true) => verify(&mut root.file(name, false, false)?, &record)?,
+                _ => return Err(Error::RecoveryConflict.into()),
+            }
             root.sync()?;
             record.view.phase = Phase::Completed;
             store.http_save(&record)?;
@@ -166,39 +178,40 @@ impl Engine {
         let mut digest = Sha256::new();
         let start = Instant::now();
         let mut local = None;
-        let result = client.receive(request.source, record.expected.is_some(), |block| {
-            let mut accept = || -> std::result::Result<(), Failure> {
-                let end = bytes + block.len() as u64;
-                if end > 8 * 1024 * 1024 * 1024 {
-                    return Err(Failure::Transport(TransportError::Limit));
-                }
-                if let Some(rate) = request.bytes_per_second {
-                    let wait = Duration::from_secs_f64(end as f64 / rate as f64);
-                    while start.elapsed() < wait && !stop() {
-                        std::thread::sleep(Duration::from_millis(10))
+        let result =
+            client.receive_until(request.source, record.expected.is_some(), &stop, |block| {
+                let mut accept = || -> std::result::Result<(), Failure> {
+                    let end = bytes + block.len() as u64;
+                    if end > ve_http::MAX_BODY {
+                        return Err(Failure::Transport(TransportError::Limit));
                     }
-                }
-                if stop() {
-                    return Err(Failure::Interrupted);
-                }
-                let check = prefix.saturating_sub(bytes).min(block.len() as u64) as usize;
-                if check > 0 {
-                    let mut old = vec![0; check];
-                    file.read_exact(&mut old)?;
-                    if old != block[..check] {
-                        return Err(Error::Identity.into());
+                    if let Some(rate) = rate {
+                        let wait = Duration::from_secs_f64(end as f64 / rate as f64);
+                        while start.elapsed() < wait && !stop() {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
                     }
-                }
-                file.write_all(&block[check..])?;
-                digest.update(block);
-                bytes = end;
-                Ok(())
-            };
-            accept().map_err(|e| {
-                local = Some(e);
-                TransportError::Sink
-            })
-        });
+                    if stop() {
+                        return Err(Failure::Interrupted);
+                    }
+                    let check = prefix.saturating_sub(bytes).min(block.len() as u64) as usize;
+                    if check > 0 {
+                        let mut old = vec![0; check];
+                        file.read_exact(&mut old)?;
+                        if old != block[..check] {
+                            return Err(Error::Identity.into());
+                        }
+                    }
+                    file.write_all(&block[check..])?;
+                    digest.update(block);
+                    bytes = end;
+                    Ok(())
+                };
+                accept().map_err(|e| {
+                    local = Some(e);
+                    TransportError::Sink
+                })
+            });
         file.sync_all()?;
         record.view.bytes = file.metadata()?.len();
         record.view.phase = Phase::Paused;
@@ -217,7 +230,6 @@ impl Engine {
             return Err(Error::HashMismatch.into());
         }
         record.digest = Some(sum);
-        verify(&mut file, &record)?;
         drop(file);
         let name = names::choose(
             hints,
@@ -239,14 +251,22 @@ impl Engine {
             record.view.phase = Phase::Publishing;
             record.view.name = Some(candidate.clone());
             store.http_save(&record)?;
-            match root.publish_part(&stage, record.file, &candidate) {
+            match root.publish_part(&stage, &candidate, |f| verify(f, &record)) {
                 Ok(()) => {
                     root.sync()?;
                     record.view.phase = Phase::Completed;
                     store.http_save(&record)?;
                     return Ok(record.view);
                 }
-                Err(Error::ExistingTarget) if request.conflict == Conflict::KeepBoth => continue,
+                Err(Error::ExistingTarget) => {
+                    record.view.phase = Phase::Paused;
+                    record.view.name = None;
+                    store.http_save(&record)?;
+                    if request.conflict == Conflict::KeepBoth {
+                        continue;
+                    }
+                    return Err(Error::ExistingTarget.into());
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -255,4 +275,75 @@ impl Engine {
 }
 fn part(key: Id) -> String {
     format!(".ve-{}.part", key.hex())
+}
+
+#[test]
+fn http09_recover_intent_locally_and_reject_same_identity_mutation() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("profile");
+    let profile = || Engine::http_open(&path, Config::default()).unwrap();
+    let root = Dir::profile(work.path()).unwrap();
+    let key = Id::new().unwrap();
+    let stage = part(key);
+    let name = "finished.bin";
+    let mut file = root.file(&stage, true, true).unwrap();
+    file.write_all(b"good").unwrap();
+    file.sync_all().unwrap();
+    let sum = Sha256::digest(b"good").into();
+    let record = Record {
+        view: Status {
+            id: 1,
+            phase: Phase::Publishing,
+            bytes: 4,
+            name: Some(name.into()),
+            verified: true,
+        },
+        root: root.id().unwrap(),
+        key,
+        file: identity(&file).unwrap(),
+        expected: Some(sum),
+        digest: Some(sum),
+        private: false,
+    };
+    let engine = profile();
+    engine.http_list().unwrap();
+    engine.http_store().unwrap().http_save(&record).unwrap();
+    drop(engine);
+    let resume = || {
+        profile().download_http(
+            &mut Client::loopback(1).unwrap(),
+            Download {
+                source: "https://a.test/file",
+                directory: work.path(),
+                stem: None,
+                expected: None,
+                conflict: Conflict::KeepBoth,
+                resume: Some(1),
+                private: false,
+                bytes_per_second: None,
+            },
+            || false,
+        )
+    };
+    file.rewind().unwrap();
+    file.write_all(b"evil").unwrap();
+    drop(file);
+    assert_eq!(resume().unwrap_err(), Failure::Engine(Error::HashMismatch));
+    assert!(!root.exists(name).unwrap());
+    root.file(&stage, false, true)
+        .unwrap()
+        .write_all(b"good")
+        .unwrap();
+    let p = work.path().join(name);
+    std::fs::write(&p, b"keep").unwrap();
+    assert_eq!(
+        resume().unwrap_err(),
+        Failure::Engine(Error::RecoveryConflict)
+    );
+    assert_eq!(std::fs::read(&p).unwrap(), b"keep");
+    std::fs::remove_file(&p).unwrap();
+    let published = resume().unwrap();
+    assert!(published.verified);
+    assert_eq!(std::fs::read(&p).unwrap(), b"good");
+    assert_eq!(profile().http_list().unwrap()[0].name, published.name);
 }

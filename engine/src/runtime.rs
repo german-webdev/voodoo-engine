@@ -701,6 +701,9 @@ impl Engine {
         }
         Self::create(path, config)
     }
+    pub(crate) fn http_rate_cap(&self) -> Option<u64> {
+        self.state.limits.bytes_per_second
+    }
     pub(crate) fn http_store(&self) -> Result<&Store> {
         self.ready()?;
         if self.state.global

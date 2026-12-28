@@ -179,7 +179,8 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
     let mut client = match opts.loopback {
         None => Client::public(),
         Some(port) => Client::loopback(port).map_err(|_| INVALID)?,
-    };
+    }
+    .with_cancel(stopped);
     let request = Download {
         source,
         directory: &dir,
@@ -193,9 +194,18 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
         private: opts.http,
         bytes_per_second: opts.limit_rate,
     };
-    let status = engine
-        .download_http(&mut client, request, stopped)
-        .map_err(failure)?;
+    let result = engine.download_http(&mut client, request, stopped);
+    if matches!(result, Err(Failure::Engine(Error::ExistingTarget))) {
+        let id = opts
+            .id
+            .or_else(|| engine.http_list().ok()?.last().map(|t| t.id));
+        if opts.json {
+            emit(&json!({"event":"blocked","id":id,"reason":"Conflict"}))?;
+        } else if let Some(id) = id {
+            eprintln!("Name conflict for task {id}. Resume with another output name.");
+        }
+    }
+    let status = result.map_err(failure)?;
     if opts.json {
         emit(&json!({"event":"completed","task":status}))
     } else {
@@ -215,12 +225,30 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
 }
 
 fn batch(engine: &mut Engine, port: Option<u16>) -> Result<()> {
-    let mut stdin = io::stdin().lock();
+    // A caller can keep stdin open indefinitely. The reader owns no engine state.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        loop {
+            let value = line(&mut stdin);
+            let end = !matches!(value, Ok(Some(_)));
+            if tx.send(value).is_err() || end {
+                break;
+            }
+        }
+    });
     let mut worst = 0;
-    while let Some(text) = line(&mut stdin)? {
+    loop {
         if stopped() {
             return Err(INTERRUPT);
         }
+        let text = match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(Some(s))) => s,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(INVALID),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        };
         let mut cmd = || -> Result<()> {
             let b: Batch = serde_json::from_str(&text).map_err(|_| INVALID)?;
             let source = Zeroizing::new(b.url.unwrap_or_default());
@@ -259,6 +287,9 @@ fn batch(engine: &mut Engine, port: Option<u16>) -> Result<()> {
             emit(&json!({"event":"error","code":code,"reason":reason}))?;
             worst = worst.max(code);
         }
+    }
+    if stopped() {
+        return Err(INTERRUPT);
     }
     if worst == 0 {
         Ok(())

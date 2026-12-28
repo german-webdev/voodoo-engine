@@ -1,4 +1,6 @@
 """Install only on disposable Actions runners. Never run on a developer workstation."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -47,10 +49,26 @@ with tempfile.TemporaryDirectory() as tmp:
                 except FileNotFoundError:
                     return None
             before = path()
+            source = root / "voodoo.exe"
+            conflict = {**os.environ, "PATH": str(root) + ";" + os.environ["PATH"]}
+            run(*install, env=conflict, expect=False, capture_output=True)
+            check(not binary.exists() and path() == before)
+            # Simulate the old build with a distinct byte identity. Only the original
+            # package binary is executed, after recovery and update.
+            original = source.read_bytes()
+            source.write_bytes(original + b"previous")
             run(*install)
             installed = path()
+            check(binary.read_bytes() == source.read_bytes())
+            source.write_bytes(original)
+            receipt = binary.parent / "install.json"
+            state = json.loads(receipt.read_text(encoding="utf-8-sig"))
+            state["previous"] = state["hash"]
+            state["hash"] = hashlib.sha256(original).hexdigest()
+            receipt.write_text(json.dumps(state), encoding="ascii")
             run(*install)
-            check(path() == installed)
+            check(path() == installed and source.read_bytes() == binary.read_bytes())
+            check("previous" not in json.loads(receipt.read_text(encoding="utf-8-sig")))
     else:
         install = ["sudo", "dpkg", "--install", artifact]
         uninstall = ["sudo", "dpkg", "--purge", "voodoo-engine"]

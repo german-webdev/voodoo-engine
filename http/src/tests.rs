@@ -446,3 +446,41 @@ fn http02_bounded_short_ranges_and_http08_changed_key() {
     assert_eq!(b, b"a");
     assert!(!t.borrow().requests[2].contains("Range:"));
 }
+
+#[test]
+fn http02_size_cap_before_first_byte_and_redirect_cancel() {
+    for head in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 8589934593\r\n\r\nx",
+        "HTTP/1.1 206 OK\r\nContent-Length: 1\r\nETag: \"tag\"\r\nContent-Range: bytes 0-0/18446744073709551615\r\n\r\nx",
+    ] {
+        let (r, data, t) = stream(&[head], false);
+        assert!(r.is_err() && data.is_empty());
+        assert_eq!(t.borrow().peers.len(), 1);
+    }
+    let (mut c, t) = setup(&["HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n", OK], None);
+    let cancel = || !t.borrow().requests.is_empty();
+    let result = c.receive_until("http://a.test/p", false, &cancel, |_| Ok(()));
+    assert_eq!(result.err(), Some(Error::Canceled));
+    assert_eq!(t.borrow().peers.len(), 1);
+}
+
+#[test]
+fn ext01_https_playlist_remains_a_file() {
+    let (roots, server) = certificates("a.test", false);
+    let playlist = "#EXTM3U\nhttps://other.test/segment\n";
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{playlist}",
+        playlist.len()
+    );
+    let (mut client, t) = setup(&[&reply], Some(server));
+    client.roots = roots;
+    let mut data = vec![];
+    client
+        .receive("https://a.test/list.m3u8", false, |b| {
+            data.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(data, playlist.as_bytes());
+    assert_eq!(t.borrow().requests.len(), 1);
+}

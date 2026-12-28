@@ -68,18 +68,16 @@ fn suffix(s: &str) -> &str {
 }
 
 pub(super) fn choose(hints: Hints, stem: Option<&str>, private: bool) -> Result<String> {
-    let name = hints
-        .disposition
-        .as_deref()
-        .and_then(disposition)
-        .or_else(|| {
-            if private {
-                None
-            } else {
-                decode(&hints.component)
-            }
-        })
-        .unwrap_or_else(|| "download".to_owned());
+    let name = if private {
+        None
+    } else {
+        hints
+            .disposition
+            .as_deref()
+            .and_then(disposition)
+            .or_else(|| decode(&hints.component))
+    }
+    .unwrap_or_else(|| "download".to_owned());
     let ext = suffix(&name);
     let name = if let Some(stem) = stem {
         validate_name(stem)?;
@@ -98,6 +96,24 @@ pub(super) fn choose(hints: Hints, stem: Option<&str>, private: bool) -> Result<
     if matches!(
         suffix(&name).to_ascii_lowercase().as_str(),
         ".exe"
+            | ".pif"
+            | ".cpl"
+            | ".wsf"
+            | ".wsh"
+            | ".msc"
+            | ".msix"
+            | ".msixbundle"
+            | ".vbe"
+            | ".jse"
+            | ".sct"
+            | ".scf"
+            | ".appinstaller"
+            | ".application"
+            | ".msp"
+            | ".mst"
+            | ".psm1"
+            | ".gadget"
+            | ".chm"
             | ".com"
             | ".bat"
             | ".cmd"
