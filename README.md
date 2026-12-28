@@ -1,6 +1,8 @@
 # Voodoo Engine
 
-A Rust transfer library and the `voodoo` command for single-file HTTP and HTTPS downloads. The [v0.3.0-alpha.1 packages](https://github.com/german-webdev/voodoo-engine/releases/tag/v0.3.0-alpha.1) are available for Windows and Ubuntu x64. The v0.4.0 milestone measures this build. The CLI version and transfer defaults are unchanged. See the [HTTP qualification results](docs/HTTP-QUALIFICATION.md) for verified times, memory, queue latency and known gaps.
+A Rust transfer library and the `voodoo` command for single-file HTTP and HTTPS downloads. [v0.4.0-alpha.1](https://github.com/german-webdev/voodoo-engine/releases/tag/v0.4.0-alpha.1) targets Windows and Ubuntu x64. This release adds an [HTTP qualification report](docs/HTTP-QUALIFICATION.md) and reproducible lab tests. Transfer behavior and defaults are unchanged.
+
+The report measures the **v0.3.0-alpha.1 binaries** on Windows 11 and Ubuntu 22.04 under WSL. Adaptive splitting did not reach the 15% p95 improvement target over fixed splitting in either local slow-tail test. External parity remains unverified. Keep one stream by default and opt in to adaptive splitting with `--adaptive` when testing multiple streams.
 
 ## Build and try the CLI
 
@@ -44,7 +46,7 @@ Exit codes are 0 for success, 2 for invalid input or unsupported operations, 3 f
 
 ## Local packaging
 
-Build with `cargo build --frozen --release -p voodoo`, then run `python tools/package.py` on the target x64 system. Packages under `target/packages` are unsigned. On Windows extract the ZIP and run `.\\install.ps1` in Windows PowerShell to add the per-user command, then open a fresh terminal. Run `.\\install.ps1 -Uninstall` from the extracted directory to remove it. On Ubuntu build the Debian package on the oldest supported system and use `sudo dpkg -i ./target/packages/voodoo-0.3.0-alpha.1-amd64.deb` and `sudo dpkg --purge voodoo-engine`. The CI installation tests use disposable machines. Keep profiles and downloads outside the program directory.
+Build with `cargo build --frozen --release -p voodoo`, then run `python tools/package.py` on the target x64 system. Packages under `target/packages` are unsigned. On Windows extract the ZIP and run `.\\install.ps1` in Windows PowerShell to add the per-user command, then open a fresh terminal. Run `.\\install.ps1 -Uninstall` from the extracted directory to remove it. On Ubuntu build the Debian package on the oldest supported system and use `sudo dpkg -i ./target/packages/voodoo-0.4.0-alpha.1-amd64.deb` and `sudo dpkg --purge voodoo-engine`. The CI installation tests use disposable machines. Keep profiles and downloads outside the program directory.
 
 ## Offline queue
 
