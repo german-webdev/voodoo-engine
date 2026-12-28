@@ -22,7 +22,10 @@ def observe(trace, command):
         env={**os.environ, "VE_ISOLATED": "1", **{
             key: "http://127.0.0.1:1" for stem in ("http_proxy", "https_proxy", "all_proxy")
             for key in (stem, stem.upper())}, "NO_PROXY": "", "no_proxy": ""})
-    calls = [s for s in trace.read_text().splitlines()
+    lines = trace.read_text().splitlines()
+    require(not any("connect(" in s and "AF_UNIX" in s and "ENOENT" not in s for s in lines),
+            "Unexpected local resolver service")
+    calls = [s for s in lines
              if re.search(r"\b(connect|sendto|sendmsg|sendmmsg)\(", s)
              and "sa_family=AF_INET" in s]
     return proc.stdout, calls
@@ -55,6 +58,7 @@ class Resolver:
 
 
 def main():
+    require(Path("/etc/nsswitch.conf").read_text().strip() == "hosts: dns", "Unexpected NSS policy")
     require(socket.if_nameindex() == [(1, "lo")], "Need a loopback-only network namespace")
     require(os.readlink("/proc/self/ns/net") != os.environ.get("VE_PARENT_NET", os.readlink("/proc/self/ns/net")),
             "Namespace did not change")

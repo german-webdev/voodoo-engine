@@ -89,6 +89,13 @@ impl Response<'_> {
     }
 }
 
+fn transport_error(err: std::io::Error, fallback: Error) -> Error {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Error::Timeout,
+        _ => fallback,
+    }
+}
+
 fn read_head(stream: Stream, url: Url) -> Result<Response<'static>> {
     let mut body = BufReader::new(stream);
     let mut head = Zeroizing::new(Vec::new());
@@ -96,7 +103,7 @@ fn read_head(stream: Stream, url: Url) -> Result<Response<'static>> {
     loop {
         if limited
             .read_until(b'\n', &mut head)
-            .map_err(|_| Error::Connection)?
+            .map_err(|e| transport_error(e, Error::Connection))?
             == 0
             || head.len() > 65536
             || !head.ends_with(b"\r\n")
@@ -193,7 +200,7 @@ impl Client {
                 stream
                     .conn
                     .complete_io(&mut stream.sock)
-                    .map_err(|_| Error::Tls)?;
+                    .map_err(|e| transport_error(e, Error::Tls))?;
                 Box::new(stream)
             } else {
                 tcp
@@ -219,7 +226,7 @@ impl Client {
             head.extend_from_slice(b"\r\n");
             io.write_all(&head)
                 .and_then(|_| io.flush())
-                .map_err(|_| Error::Connection)?;
+                .map_err(|e| transport_error(e, Error::Connection))?;
             let response = read_head(io, url)?;
             deadline.headers_complete();
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {

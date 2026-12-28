@@ -87,7 +87,7 @@ impl Network for Direct {
     }
     fn connect(&mut self, address: SocketAddr, deadline: Deadline) -> Result<Stream> {
         let socket = TcpStream::connect_timeout(&address, Duration::from_secs(10))
-            .map_err(|_| Error::Connection)?;
+            .map_err(|e| transport_error(e, Error::Connection))?;
         if socket.peer_addr().map_err(|_| Error::Connection)? != address {
             return Err(Error::DeniedAddress);
         }
