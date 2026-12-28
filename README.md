@@ -57,7 +57,9 @@ Build with `cargo build --frozen --release -p voodoo`, then run `python tools/pa
 
 ## BitTorrent evaluation
 
-The [isolated lab](docs/BITTORRENT-LAB.md) defines a candidate adapter contract, deterministic torrent and magnet inputs and loopback reference transfers. Run `python -B lab/test_bt.py` for offline verification. BitTorrent remains unavailable in the engine and CLI.
+**[Backend selection is deferred](docs/BITTORRENT-DECISION.md).** Both [tested builds](docs/BITTORRENT-SCREEN.md) failed mandatory format checks. BitTorrent remains unavailable in the engine and CLI. Integration and desktop release qualification remain blocked.
+
+The [isolated lab](docs/BITTORRENT-LAB.md) defines a candidate adapter contract, deterministic torrent and magnet inputs and loopback reference transfers. Run `python -B lab/test_bt.py` for offline verification.
 
 ## HTTP transport
 
