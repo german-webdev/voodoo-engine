@@ -62,6 +62,7 @@ pub enum Failure {
     Interrupted,
     NeedsSource,
     RestartRequired,
+    ResponseBudget,
 }
 impl From<Error> for Failure {
     fn from(v: Error) -> Self {
@@ -537,7 +538,7 @@ impl Session<'_> {
                 return Ok(());
             }
         }
-        Err(Failure::Transport(TransportError::Limit))
+        Err(Failure::ResponseBudget)
     }
 }
 #[test]

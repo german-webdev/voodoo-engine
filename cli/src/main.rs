@@ -115,6 +115,7 @@ fn failure(e: Failure) -> Fail {
         Failure::Engine(e) => engine_error(e),
         Failure::Interrupted => INTERRUPT,
         Failure::NeedsSource => (2, "NeedsSource"),
+        Failure::ResponseBudget => (3, "ResponseBudget"),
         Failure::RestartRequired => (3, "RestartRequired"),
         Failure::Transport(e) => match e {
             TransportError::InvalidUrl | TransportError::Credentials => INVALID,

@@ -51,6 +51,8 @@ class Fixture(BaseHTTPRequestHandler):
             tag = None
         start = int(raw[6:].split("-")[0]) if raw else 0
         stop = 8 * M if mode == "short" and start == 0 else total
+        if mode == "tiny":
+            stop = start + 1
         if mode in ["ignored", "ignored-new"]:
             self.send_response(200)
             start = 0
@@ -173,6 +175,15 @@ def cases(s, other, root):
     run(s, conflict, "resume")
     assert len(s.log) == before and (conflict / "data (1)").read_bytes() == s.data
     assert (conflict / "data").read_bytes() == b"keep"
+    # A finite response budget may pause a valid sequence of short ranges.
+    s.data = s.data[:17]
+    s.mode = "tiny"
+    tiny = root / "tiny"
+    tiny.mkdir()
+    assert run(s, tiny, code=3)[0]["reason"] == "ResponseBudget"
+    run(s, tiny, "retry")
+    assert s.log[-1][:2] == ("bytes=16-16", TAG)
+    assert (tiny / "data").read_bytes() == s.data
     print("API-08 HTTP-03 HTTP-04 passed", flush=True)
     s.mode = (404, "", "")
     before = len(s.log)
