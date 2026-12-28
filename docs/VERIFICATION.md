@@ -1,8 +1,14 @@
 # Offline iteration · local verification · 2026-12-28
 
-[Roadmap #19](https://github.com/german-webdev/voodoo-engine/issues/19) is the source of work order and dependencies. This record covers pre-PR tests on a working tree based on 73a4157. Consult the checks on the latest PR head for hosted results. P1 remains open.
+[Roadmap #19](https://github.com/german-webdev/voodoo-engine/issues/19) is the source of work order and dependencies. The baseline below covers pre-PR tests on a working tree based on 73a4157. Consult the checks on the latest PR head for hosted results. Platform qualification remains separate from issue acceptance.
 
-## Backlog
+## Review follow-up
+
+Windows 11 x64 passed `python tools/desktop.py` with the changes in [9507bfe](https://github.com/german-webdev/voodoo-engine/commit/9507bfea19b874467ee2375e85c972197f9b5f46). Both feature configurations passed 35 Rust tests each. New cases cover admission with sustained high-priority backlogs, stale position requests, invalid rates, interrupted publication of multiple results, stage allocation, temporary rename failures and secret loss across both cancellation and conflict resolution.
+
+The desktop checks now exercise one small transfer and 18 cases for each of the file and tree layouts. They include a clean cycle, a lost receipt, a process stop after syncing a fresh stage but before recording its identity, and the 15 write and publication boundaries below. Each completed transfer must produce exactly one publication event and preserve the original destination. The 24 MiB digest and byte counts are unchanged.
+
+## Pre-PR backlog snapshot
 
 | Issue | Local implementation | Verified here | Blocker or remaining work |
 |---|---|---|---|
@@ -103,4 +109,4 @@ python tools/android.py
 
 The separate cdylib calls the facade to open a disposable host-supplied profile, inspect the snapshot and shut down. The contract, scheduler and writer come from the same library as on desktop. The engine has no dependency on the lab, shell, Java process or CLI. Windows bindings are target-specific. The Android branch uses Bionic and a direct no-replace system call in place of a glibc wrapper. The directory descriptor path, file locks and kernel policy still need device tests. Treat the probe entry point as disposable.
 
-[AND-01 metadata and symbol list](AND-01.json) records the working tree base, lock, Clang and SHA-256. The only test .so was linked against API 26 with undefined-symbol checks. Dynamic dependencies were libc.so, libdl.so and libm.so. All four LOAD alignments were 16,384. Only ve_probe was exported. A temporary copy marked x86-64 was rejected. Static alignment says nothing about runtime page support. The local link result justified including android-arm64 in the proposed aggregate check. Runtime acceptance, app packaging and publishing remain separate decisions.
+[AND-01 metadata and symbol list](AND-01.json) records the clean build revision, lock, Clang and SHA-256 after the review fixes. The only test .so was linked against API 26 with undefined-symbol checks. Dynamic dependencies were libc.so, libdl.so and libm.so. All four LOAD alignments were 16,384. Only ve_probe was exported. A temporary copy marked x86-64 was rejected. Static alignment says nothing about runtime page support. The required aggregate includes android-arm64. Runtime acceptance, app packaging and publishing remain separate decisions.

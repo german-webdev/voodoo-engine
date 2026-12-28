@@ -4,10 +4,10 @@
   "ndk": "28.2.13676358",
   "rust": "rustc 1.94.1 (e408947bf 2026-03-25)",
   "clang": "Android (13624864, based on r530567e) clang version 19.0.1 (https://android.googlesource.com/toolchain/llvm-project 97a699bf4812a18fb657c2779f5296a4ab2694d2)",
-  "revision": "73a41575481e671c14862998508a9c2292505c3c",
-  "dirty": true,
+  "revision": "63dd97db6c88b867e10e39612f7142e114853020",
+  "dirty": false,
   "lock": "2811f7d1ccfffe1a7996715ab742f25892a725840155f5f096f5c8025b80670a",
-  "sha256": "8e634d792b1948f32cf7a02a1abff94349ef81d992a713fb29f464e357e4d81c",
+  "sha256": "a1f99d4881814397877bf4fee614b08561827c49c3e1f8e7ccd34790f84d4aa7",
   "needed": [
     "libc.so",
     "libdl.so",
