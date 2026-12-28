@@ -40,7 +40,13 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Location", "http://127.0.0.1:1/unreachable")
             self.end_headers()
             return
-        if route == "/range":
+        if route == "/large.bin":
+            start = int(self.headers["Range"][6:].split("-")[0])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{LARGE-1}/{LARGE}")
+            self.send_header("ETag", '"stable"')
+            data = DATA[start:]
+        elif route == "/range":
             offset = 0 if self.headers.get("Range") == "bytes=0-" else 1000
             limit = len(SMALL) if offset else 1000
             self.send_response(206)
@@ -107,7 +113,7 @@ def run(exe, work, endpoint):
     check(not (work / "close").exists(), "unknown end")
     invoke(base + "/close", *local, "--checksum", sha)
     invoke(base + "/range", *local, "--connections", "2", "--jobs", "1")
-    check((work / "range").read_bytes() == SMALL and calls[-1][1:] == ("bytes=1000-", '"alpha"'), "HTTP-02")
+    check((work / "range").read_bytes() == SMALL and calls[-1][1:] == ("bytes=1000-4096", '"alpha"'), "HTTP-02")
     invoke(base + "/denied", *local, code=3)
     invoke(base + "/redirect", *local)
     check((work / "redirect").read_bytes() == SMALL and calls[-1][1] is None, "HTTP-08")
@@ -172,6 +178,7 @@ def run(exe, work, endpoint):
             last = invoke("list", "--json", machine=True)[0]["tasks"][-1]
             check(last["phase"] == "Paused" and last["bytes"] > 0, "paused")
             invoke("resume", str(last["id"]), "--http", *local, "-o", f"stop{i}", stdin=base + "/large.bin\n")
+            check(calls[-1][1:] == (f"bytes={last['bytes']}-{LARGE-1}", '"stable"'), "resume range")
             check((work / f"stop{i}").read_bytes() == DATA, "resume")
     damaged = work / "broken"
     damaged.mkdir()

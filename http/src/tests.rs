@@ -422,7 +422,7 @@ fn http02_bounded_short_ranges_and_http08_changed_key() {
     let (r, b, t) = stream(&[first, last], false);
     r.unwrap();
     assert_eq!(b, b"ab");
-    assert!(t.borrow().requests[1].contains("Range: bytes=1-\r\nIf-Range: \"v\""));
+    assert!(t.borrow().requests[1].contains("Range: bytes=1-1\r\nIf-Range: \"v\""));
     for next in [
         last.replace("\"v\"", "\"V\""),
         last.replace("/2", "/3"),
@@ -444,7 +444,7 @@ fn http02_bounded_short_ranges_and_http08_changed_key() {
     );
     assert_eq!(r, Err(Error::Changed));
     assert_eq!(b, b"a");
-    assert!(!t.borrow().requests[2].contains("Range:"));
+    assert_eq!(t.borrow().requests.len(), 2);
 }
 
 #[test]

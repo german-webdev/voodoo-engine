@@ -706,7 +706,11 @@ impl Engine {
     }
     pub(crate) fn http_store(&self) -> Result<&Store> {
         self.ready()?;
-        if self.state.global
+        self.store.as_ref().ok_or(Error::InvalidTransition)
+    }
+    pub(crate) fn http_admission(&self, queue_while_held: bool) -> Result<(&Store, bool)> {
+        self.ready()?;
+        if (self.state.global && !queue_while_held)
             || self.state.tasks.iter().any(|t| {
                 matches!(
                     t.view.phase,
@@ -718,7 +722,10 @@ impl Engine {
         {
             return Err(Error::Busy);
         }
-        self.store.as_ref().ok_or(Error::InvalidTransition)
+        Ok((
+            self.store.as_ref().ok_or(Error::InvalidTransition)?,
+            self.state.global,
+        ))
     }
     pub(crate) fn http_profile_contains(&self, p: &Path) -> Result<bool> {
         let id = self.profile.id()?;

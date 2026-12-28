@@ -221,6 +221,33 @@ impl Store {
         }
         Ok(out)
     }
+    pub(crate) fn http_until(&self, origin: [u8; 32], delay: Option<u64>) -> Result<u64> {
+        self.0.execute_batch("CREATE TABLE IF NOT EXISTS http_cooldowns(origin BLOB PRIMARY KEY, body BLOB NOT NULL)")?;
+        let old = self
+            .0
+            .query_row(
+                "SELECT body FROM http_cooldowns WHERE origin=?1",
+                [origin],
+                |r| r.get(0),
+            )
+            .optional()?
+            .map(decode::<([u8; 32], u64)>)
+            .transpose()?
+            .unwrap_or((origin, 0));
+        if old.0 != origin {
+            return Err(Error::CorruptStore);
+        }
+        if let Some(deadline) = delay
+            && deadline > old.1
+        {
+            self.0.execute(
+                "INSERT OR REPLACE INTO http_cooldowns VALUES(?1,?2)",
+                params![origin, encode(&(origin, deadline))?],
+            )?;
+            return Ok(deadline);
+        }
+        Ok(old.1)
+    }
     pub(crate) fn http_save(&self, item: &crate::http::Record) -> Result<()> {
         self.0.execute("INSERT INTO http_downloads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
             params![i64::try_from(item.view.id).map_err(|_|Error::CorruptStore)?,encode(item)?])?;
