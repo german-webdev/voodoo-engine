@@ -79,8 +79,21 @@ class Handler(BaseHTTPRequestHandler):
             if s.mode == "fixed" and slow:
                 assert s.fast.wait(timeout=20)
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {lo}-{hi-1}/{len(DATA)}")
-            self.send_header("ETag", '"other"' if slow and s.mode == "changed" else '"stable"')
+            # Delay response headers on both fast peers. This keeps
+            # slots busy for six seconds without making either fast response
+            # eligible for the slow-body heuristic. Stay below the idle limit.
+            late = first and not initial and not slow and s.mode == "cancel"
+            for name, value in (
+                ("Content-Range", f"bytes {lo}-{hi-1}/{len(DATA)}"),
+                ("ETag", '"other"' if slow and s.mode == "changed" else '"stable"'),
+            ):
+                if late:
+                    self.flush_headers()
+                    time.sleep(2)
+                self.send_header(name, value)
+            if late:
+                self.flush_headers()
+                time.sleep(2)
             if slow and s.mode == "drip":
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
@@ -101,13 +114,6 @@ class Handler(BaseHTTPRequestHandler):
                 if 2*M < lo < hi < 9*M:
                     s.splitting.set()
                 s.release.wait(15)
-            if first and not initial and not slow and s.mode == "cancel":
-                # Reproduce a late successful peer. No slot can be reused
-                # during the original five-second slow-response window.
-                for _ in range(6):
-                    time.sleep(1)
-                    self.wfile.write(DATA[lo:lo+M//16])
-                    lo += M//16
             if slow and s.mode in ("stall", "adapt", "cancel", "fixed-slow", "rate"):
                 if s.mode == "stall":
                     self.wfile.write(DATA[lo:lo+5*M])
