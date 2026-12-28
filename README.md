@@ -55,6 +55,10 @@ Build with `cargo build --frozen --release -p voodoo`, then run `python tools/pa
 - After reopening, unfinished transfers wait for explicit action. Recovery verifies committed ranges and reconciles interrupted publication. Inspect the final name through `inspect_local`.
 - Use only a new, empty, local test directory. Output layouts and root slots are fixed for the lab. Secrets are memory-only. There is no management listener, background service, or BitTorrent implementation.
 
+## BitTorrent evaluation
+
+The [isolated lab](docs/BITTORRENT-LAB.md) defines a candidate adapter contract, deterministic torrent and magnet inputs and loopback reference transfers. Run `python -B lab/test_bt.py` for offline verification. BitTorrent remains unavailable in the engine and CLI.
+
 ## HTTP transport
 
 The standalone `ve-http` crate provides a blocking HTTP/1.1 GET with single-use connections. The default public policy filters the entire resolver answer and connects to one approved IP. HTTPS verifies the original host against the bundled WebPKI roots. Redirects repeat admission, stop after five hops and clear range state across resources. Arbitrary authorization is unavailable. The separate loopback policy permits only 127.0.0.1 on one explicit port. Neither mode reads proxy variables, follows redirects in a lower layer or retries failed connections. Errors report categories without the URL. The transfer layer validates framing, byte ranges and strong validators before joining responses. Close-delimited transfers require an expected checksum. Chunk extensions and trailers are unsupported.
