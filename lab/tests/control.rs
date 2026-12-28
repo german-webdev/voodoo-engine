@@ -226,6 +226,78 @@ fn api02_starvation_bound() {
     }
 }
 #[test]
+fn api02_review_fairness_with_a_high_priority_backlog() {
+    for backlog in [11, 24] {
+        let (_dir, mut e) = engine(Config::default());
+        cmd(
+            &mut e,
+            Command::SetLimits(Limits {
+                active: 1,
+                bytes_per_second: None,
+            }),
+        );
+        queue(&mut e, 1);
+        let mut low = spec(0);
+        low.priority = Priority::Low;
+        let waiting = cmd(&mut e, Command::Add(low)).tasks[0];
+        let mut high = spec(0);
+        high.priority = Priority::High;
+        cmd(&mut e, Command::AddBatch(vec![high.clone(); backlog]));
+        for _ in 0..10 {
+            let current = active(&e)[0];
+            cmd(&mut e, Command::Cancel(current));
+            cmd(&mut e, Command::Add(high.clone()));
+        }
+        let current = active(&e)[0];
+        cmd(&mut e, Command::Cancel(current));
+        assert_eq!(active(&e), vec![waiting]);
+    }
+}
+
+#[test]
+fn api02_review_new_position_supersedes_next() {
+    for defer in [true, false] {
+        let (_dir, mut e) = engine(Config::default());
+        let ids = queue(&mut e, 4);
+        let (a, b, c) = (ids[0], ids[2], ids[3]);
+        cmd(&mut e, Command::MoveBefore(c, b));
+        cmd(
+            &mut e,
+            if defer {
+                Command::Defer(c)
+            } else {
+                Command::SetPriority(c, Priority::Low)
+            },
+        );
+        assert_eq!(view(&e, b).rank, Some(1));
+        cmd(&mut e, Command::Cancel(a));
+        assert_eq!(view(&e, b).phase, Phase::Transferring);
+    }
+}
+
+#[test]
+fn api05_review_reject_zero_rate_atomically() {
+    let (_dir, mut e) = engine(Config::default());
+    let mut invalid = spec(1);
+    invalid.bytes_per_second = Some(0);
+    let snapshot = e.snapshot();
+    for command in [
+        Command::Add(invalid.clone()),
+        Command::AddBatch(vec![spec(1), invalid]),
+        Command::SetLimits(Limits {
+            active: 1,
+            bytes_per_second: Some(0),
+        }),
+    ] {
+        assert_eq!(
+            e.submit(Envelope::new(command).unwrap()),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(e.snapshot(), snapshot);
+    }
+}
+
+#[test]
 fn api03_pause_restart_and_subscriber() {
     let (dir, mut e) = engine(Config::default());
     let ids = queue(&mut e, 4);

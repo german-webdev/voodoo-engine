@@ -35,7 +35,9 @@ fn run() -> Result<()> {
     let path = Path::new(dir);
     let fence = Arc::new(Fence {
         name: point.clone(),
-        armed: AtomicBool::new(action == "open" || point == "AfterCommit"),
+        armed: AtomicBool::new(
+            action == "open" || matches!(point.as_str(), "AfterCommit" | "AfterStageSync"),
+        ),
     });
     let config = Config {
         observer: fence.clone(),

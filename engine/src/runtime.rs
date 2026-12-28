@@ -160,7 +160,7 @@ impl Engine {
     fn recover(&mut self) -> Result<()> {
         self.config.observer.at(Point::Recovery)?;
         let mut s = self.state.clone();
-        let mut recovered = Change::Recovered;
+        let mut published = Vec::new();
         s.tasks.retain(|t| !t.removed());
         for t in &mut s.tasks {
             t.finish_stop();
@@ -172,19 +172,26 @@ impl Engine {
             }
             match disk::recover(&self.profile, t) {
                 Ok(Some(p)) => {
-                    // Only one synchronous publication can straddle a process exit.
-                    if matches!(recovered, Change::Published(..)) {
-                        return Err(Error::CorruptStore);
-                    }
-                    Self::complete(t, p);
-                    recovered = Change::Published(t.id(), p);
+                    // A directory sync can fail after several independent renames.
+                    // Keep the remaining intents recoverable between event commits.
+                    t.view.phase = Phase::Publishing;
+                    t.view.error = None;
+                    published.push((t.id(), p));
                 }
                 Ok(None) => {
+                    if t.intent.take().is_some() {
+                        // Only the verified stage exists. A new attempt must
+                        // reserve a name again, following an explicit resume.
+                        t.view.phase = Phase::Paused;
+                        t.view.recovery = true;
+                        t.view.error = None;
+                    }
                     if t.view.result.is_some() {
                         t.view.phase = Phase::Completed;
                         t.view.error = None;
                     }
                     if t.spec.secret.is_some()
+                        && t.view.phase != Phase::Canceled
                         && t.view.result.is_none()
                         && matches!(
                             t.view.error,
@@ -208,8 +215,13 @@ impl Engine {
             }
         }
         s.schedule()?;
-        if s != self.state {
-            self.save(s, recovered, None)?;
+        if published.is_empty() && s != self.state {
+            return self.save(s, Change::Recovered, None);
+        }
+        for (id, p) in published {
+            Self::complete(s.edit(id)?, p);
+            self.save(s, Change::Published(id, p), None)?;
+            s = self.state.clone();
         }
         Ok(())
     }
@@ -437,6 +449,7 @@ impl Engine {
                 Err(e) => return self.block(id, e),
             };
             let mut s = self.state.clone();
+            self.config.observer.at(Point::AfterStageSync)?;
             s.edit(id)?.artifact = Some(a);
             self.save(s, Change::Prepared(id), None)?;
         }
@@ -585,6 +598,7 @@ impl Engine {
     fn complete(t: &mut queue::Task, p: Publication) {
         t.view.result = Some(p);
         t.view.phase = Phase::Completed;
+        t.view.recovery = false;
         t.view.error = None;
         t.admission = None;
         t.intent = None;
@@ -643,13 +657,7 @@ impl Engine {
         self.reads.clear();
         let mut stop = || -> Result<()> {
             self.drain(timeout)?;
-            if self.failed_drain
-                || self
-                    .state
-                    .tasks
-                    .iter()
-                    .any(|t| t.view.phase == Phase::Publishing)
-            {
+            if self.failed_drain || self.state.tasks.iter().any(|t| t.intent.is_some()) {
                 return Err(Error::DrainFailed);
             }
             let mut s = self.state.clone();

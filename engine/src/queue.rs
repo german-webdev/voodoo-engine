@@ -6,6 +6,9 @@ use std::collections::HashSet;
 pub(crate) struct Identity(pub u64, pub u64);
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Artifact {
+    // Older profiles used the task ID for the stage directory.
+    #[serde(default)]
+    pub stage_key: Option<Id>,
     pub root: Identity,
     pub stage: Identity,
     pub payload: Identity,
@@ -31,13 +34,16 @@ pub(crate) struct Task {
     pub extents: Vec<Extent>,
     pub intent: Option<Publication>,
     pub admission: Option<u64>,
-    skipped: u8,
+    skipped: u64,
+    #[serde(default)]
+    arrival: (u64, u8),
     stopping: Option<Stop>,
 }
 impl Task {
-    fn new(spec: TaskSpec) -> Result<Self> {
+    fn new(spec: TaskSpec, arrival: (u64, u8)) -> Result<Self> {
         if spec.length > i64::MAX as u64
             || spec.root >= 8
+            || spec.bytes_per_second == Some(0)
             || (spec.layout == Layout::TreeV1 && spec.length != 524288)
         {
             return Err(Error::InvalidInput);
@@ -68,6 +74,7 @@ impl Task {
             intent: None,
             admission: None,
             skipped: 0,
+            arrival,
             stopping: None,
         })
     }
@@ -241,7 +248,7 @@ impl State {
                     if spec.secret.is_some_and(|k| !secrets.contains(&k)) {
                         return Err(Error::SecretRequired);
                     }
-                    let t = Task::new(spec.clone())?;
+                    let t = Task::new(spec.clone(), (self.revision, ids.len() as u8))?;
                     ids.push(t.id());
                     self.insert(t);
                 }
@@ -250,6 +257,7 @@ impl State {
                 if !self.get(*id)?.waiting() || !self.get(*before)?.waiting() || id == before {
                     return Err(Error::InvalidTransition);
                 }
+                self.clear_preference(*id)?;
                 let t = self.tasks.remove(self.index(*id)?);
                 self.tasks.insert(self.index(*before)?, t);
                 if self.tasks.iter().find(|t| t.waiting()).map(Task::id) == Some(*id) {
@@ -260,6 +268,7 @@ impl State {
                 if !self.get(*id)?.waiting() {
                     return Err(Error::InvalidTransition);
                 }
+                self.clear_preference(*id)?;
                 let mut t = self.tasks.remove(self.index(*id)?);
                 t.view.priority = *p;
                 t.spec.priority = *p;
@@ -272,6 +281,7 @@ impl State {
                 ) {
                     return Err(Error::InvalidTransition);
                 }
+                self.clear_preference(*id)?;
                 self.stop(*id, Stop::Requeue, writes)?;
                 let t = self.tasks.remove(self.index(*id)?);
                 self.tasks.push(t);
@@ -295,7 +305,7 @@ impl State {
                 }
             }
             SetLimits(l) => {
-                if !(1..=8).contains(&l.active) {
+                if !(1..=8).contains(&l.active) || l.bytes_per_second == Some(0) {
                     return Err(Error::InvalidInput);
                 }
                 self.limits = *l;
@@ -410,13 +420,22 @@ impl State {
                 t.view.phase = Phase::Queued;
             }
         }
-        if self.tasks.iter().any(|t| {
-            (t.waiting() || t.busy()) && t.spec.secret.is_some_and(|k| !secrets.contains(&k))
-        }) {
-            return Err(Error::SecretRequired);
+        // A canceled task and a name conflict retain their own resolution
+        // step across restarts. Ask for the missing secret only afterwards.
+        for t in &mut self.tasks {
+            if t.waiting() && t.spec.secret.is_some_and(|k| !secrets.contains(&k)) {
+                t.fail(Error::SecretRequired);
+            }
         }
         self.schedule()?;
         Ok(ids)
+    }
+    fn clear_preference(&mut self, id: Id) -> Result<()> {
+        if self.next == Some(id) {
+            self.next = None;
+        }
+        self.edit(id)?.skipped = 0;
+        Ok(())
     }
     pub fn active(&self) -> usize {
         self.tasks.iter().filter(|t| t.busy()).count()
@@ -445,11 +464,18 @@ impl State {
                 .iter()
                 .filter(ready)
                 .filter(|t| Some(t.id()) != held);
-            let preferred = reserved.or(self.next.take());
+            let preferred = reserved.or_else(|| self.next.take());
             let Some(chosen) = candidates
                 .clone()
                 .find(|t| Some(t.id()) == preferred)
-                .or_else(|| candidates.clone().find(|t| t.skipped >= 10))
+                .or_else(|| {
+                    // High-priority arrivals may continually jump the queue.
+                    // Break ties by the durable submission order, not rank.
+                    candidates
+                        .clone()
+                        .filter(|t| t.skipped >= 10)
+                        .min_by_key(|t| (std::cmp::Reverse(t.skipped), t.arrival))
+                })
                 .or_else(|| candidates.next())
                 .map(Task::id)
             else {

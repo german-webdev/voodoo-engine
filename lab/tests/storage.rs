@@ -238,6 +238,160 @@ fn fs03_failures_preserve_checkpoint() {
     }
 }
 #[test]
+fn fs04_review_uncommitted_stage_is_preserved() {
+    let (dir, mut e) = setup(());
+    let id = add(&mut e, spec(1));
+    let stage = dir
+        .path()
+        .join("out-0")
+        .join(format!(".ve-{:032x}", u128::from_be_bytes(id.0)));
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("payload"), b"keep").unwrap();
+    drop(e);
+    let mut e = open(&dir);
+    e.submit(Envelope::new(Command::Resume(id)).unwrap())
+        .unwrap();
+    deliver(&mut e, id);
+    e.drain(WAIT).unwrap();
+    e.finish(id).unwrap();
+    assert_eq!(fs::read(stage.join("payload")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(e.inspect_local(id).unwrap()).unwrap(),
+        fixture(0, 1)
+    );
+}
+
+#[test]
+fn fs04_review_reconcile_multiple_renames_once() {
+    let (dir, mut e) = setup(Fault(Point::AfterRename, Error::Storage));
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = add(&mut e, spec(1));
+        deliver(&mut e, id);
+        e.drain(WAIT).unwrap();
+        assert_eq!(e.finish(id), Err(Error::Storage));
+        ids.push(id);
+    }
+    let cursor = e.snapshot().cursor;
+    let shutdown = e.shutdown(WAIT);
+    drop(e);
+    let mut e = open(&dir);
+    assert!(matches!(shutdown, Shutdown::Incomplete { .. }));
+    for id in ids {
+        assert_eq!(
+            fs::read(e.inspect_local(id).unwrap()).unwrap(),
+            fixture(0, 1)
+        );
+        assert_eq!(e.finish(id), Err(Error::InvalidTransition));
+    }
+    let expected = e.snapshot();
+    drop(e);
+    let e = open(&dir);
+    assert_eq!(e.snapshot(), expected);
+    let events = e.subscribe(cursor).unwrap();
+    for t in expected.tasks {
+        let p = t.result.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| ev.change == Change::Published(t.id, p))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn fs04_review_retry_after_failed_rename() {
+    let (dir, mut e) = setup(Fault(Point::BeforeRename, Error::SharingViolation));
+    let id = add(&mut e, spec(1));
+    deliver(&mut e, id);
+    e.drain(WAIT).unwrap();
+    assert_eq!(e.finish(id), Err(Error::SharingViolation));
+    drop(e);
+    let mut e = open(&dir);
+    let t = &e.snapshot().tasks[0];
+    assert_eq!((t.phase, t.durable), (Phase::Paused, 1));
+    e.submit(Envelope::new(Command::Resume(id)).unwrap())
+        .unwrap();
+    e.finish(id).unwrap();
+    assert_eq!(
+        fs::read(e.inspect_local(id).unwrap()).unwrap(),
+        fixture(0, 1)
+    );
+}
+
+#[test]
+fn api04_pending_cancel_survives_secret_loss() {
+    let (dir, mut e) = setup(());
+    let mut task = spec(1);
+    task.secret = Some(e.prepare_input(vec![7]).unwrap());
+    let id = add(&mut e, task);
+    deliver(&mut e, id);
+    let cancel = Envelope::new(Command::Cancel(id)).unwrap();
+    let receipt = e.submit(cancel.clone()).unwrap();
+    // Drop joins the worker, leaving the pending effect for recovery.
+    drop(e);
+    let mut e = open(&dir);
+    assert_eq!(e.submit(cancel), Ok(receipt.clone()));
+    assert_eq!(
+        e.wait_effect(receipt.effect.unwrap(), WAIT),
+        Ok(Outcome::Done)
+    );
+    let key = e.prepare_input(vec![8]).unwrap();
+    assert_eq!(
+        e.submit(Envelope::new(Command::ProvideSecret(id, key)).unwrap()),
+        Err(Error::SecretRequired)
+    );
+    e.submit(Envelope::new(Command::ResumeAll).unwrap())
+        .unwrap();
+    assert_eq!(e.snapshot().tasks[0].phase, Phase::Canceled);
+}
+
+#[test]
+fn sec01_review_secret_after_cancel_or_name_conflict() {
+    for canceled in [true, false] {
+        let (dir, mut e) = setup(());
+        let original = dir.path().join("out-0/sample.bin");
+        fs::write(&original, b"keep").unwrap();
+        let mut task = spec(0);
+        task.secret = Some(e.prepare_input(vec![7]).unwrap());
+        task.conflict = if canceled {
+            Conflict::KeepBoth
+        } else {
+            Conflict::Ask
+        };
+        let id = add(&mut e, task);
+        if canceled {
+            e.submit(Envelope::new(Command::Cancel(id)).unwrap())
+                .unwrap();
+        } else {
+            assert_eq!(e.finish(id), Err(Error::ExistingTarget));
+        }
+        drop(e);
+        let mut e = open(&dir);
+        let t = &e.snapshot().tasks[0];
+        let command = if canceled {
+            assert_eq!(t.phase, Phase::Canceled);
+            Command::Retry(id)
+        } else {
+            assert_eq!(t.error, Some(Error::ExistingTarget));
+            Command::ResolveConflict(id)
+        };
+        e.submit(Envelope::new(command).unwrap()).unwrap();
+        assert_eq!(e.snapshot().tasks[0].error, Some(Error::SecretRequired));
+        let key = e.prepare_input(vec![8]).unwrap();
+        e.submit(Envelope::new(Command::ProvideSecret(id, key)).unwrap())
+            .unwrap();
+        assert_eq!(e.snapshot().tasks[0].phase, Phase::Paused);
+        e.submit(Envelope::new(Command::Resume(id)).unwrap())
+            .unwrap();
+        assert_eq!(e.finish(id).unwrap().copy, 1);
+        assert_eq!(fs::read(original).unwrap(), b"keep");
+    }
+}
+
+#[test]
 fn fs04_ambiguous_intent_and_missing_result() {
     for both in [true, false] {
         let (d, mut e) = setup(Fault(Point::AfterIntent, Error::Internal));

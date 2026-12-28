@@ -66,8 +66,8 @@ impl Layout {
 pub(crate) fn root_name(t: &Task) -> String {
     format!("out-{}", t.spec.root)
 }
-fn stage_name(t: &Task) -> String {
-    format!(".ve-{}", t.id().hex())
+fn stage_name(key: Id) -> String {
+    format!(".ve-{}", key.hex())
 }
 fn tree(t: &Task) -> bool {
     t.spec.layout == Layout::TreeV1
@@ -85,7 +85,10 @@ pub(crate) fn create(profile: &Dir, t: &Task, expected: queue::Identity) -> Resu
     if root.id()? != expected {
         return Err(Error::Identity);
     }
-    let stage = root.child(&stage_name(t), true)?;
+    // A previous attempt may have crashed after mkdir but before commit.
+    // Never adopt or remove an object without a committed identity.
+    let key = Id::new()?;
+    let stage = root.child(&stage_name(key), true)?;
     let folder = if tree(t) {
         Some(stage.child("payload", true)?)
     } else {
@@ -101,6 +104,7 @@ pub(crate) fn create(profile: &Dir, t: &Task, expected: queue::Identity) -> Resu
     d.sync()?;
     stage.sync()?;
     Ok(Artifact {
+        stage_key: Some(key),
         root: root.id()?,
         stage: stage.id()?,
         payload: if tree(t) { d.id()? } else { files[0] },
@@ -118,7 +122,8 @@ fn root(profile: &Dir, t: &Task) -> Result<Dir> {
     Ok(r)
 }
 fn stage(root: &Dir, t: &Task) -> Result<Dir> {
-    let d = root.child(&stage_name(t), false)?;
+    let key = artifact(t)?.stage_key.unwrap_or_else(|| t.id());
+    let d = root.child(&stage_name(key), false)?;
     if d.id()? != artifact(t)?.stage {
         return Err(Error::Identity);
     }

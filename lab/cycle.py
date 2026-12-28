@@ -72,7 +72,7 @@ def one(exe, kind, point):
         out = root / "out-0"
         old = out / ("ve-set" if tree else "sample.bin")
         target = out / ("ve-set (1)" if tree else "sample (1).bin")
-        if point == "AfterCommit":
+        if point in ("AfterCommit", "AfterStageSync"):
             call(exe, root, "start", kind, point)
             pause = 0
         else:
@@ -85,7 +85,7 @@ def one(exe, kind, point):
         marker.write_bytes(b"untouched")
         if call(exe, root, "open", kind) != [f"STATE Paused {pause}"]:
             raise ValueError("unclean pause")
-        if point not in ("-", "AfterCommit"):
+        if point not in ("-", "AfterCommit", "AfterStageSync"):
             call(exe, root, "resume", kind, point)
             call(exe, root, "open", kind, "Recovery")
             state, = call(exe, root, "open", kind)
@@ -136,8 +136,8 @@ if __name__ == "__main__":
     if args.rounds < 1:
         parser.error("rounds must be positive")
     for variant in args.kinds:
-        for boundary in args.points or (["-", "AfterCommit"] + POINTS if args.crash else ["-"]):
-            if variant == "small" and boundary == "AfterCommit":
+        for boundary in args.points or (["-", "AfterCommit", "AfterStageSync"] + POINTS if args.crash else ["-"]):
+            if variant == "small" and boundary in ("AfterCommit", "AfterStageSync"):
                 continue
             with concurrent.futures.ThreadPoolExecutor(args.jobs) as workers:
                 attempts = [workers.submit(one, args.executable.resolve(), variant, boundary)

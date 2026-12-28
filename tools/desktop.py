@@ -29,6 +29,5 @@ for features in ([], ["--no-default-features"]):
 run("cargo", "build", "--frozen", "-p", "voodoo-engine", "--no-default-features")
 run(sys.executable, "lab/verify.py")
 exe = "target/debug/ve-lab" + (".exe" if sys.platform == "win32" else "")
-run(sys.executable, "lab/cycle.py", exe, "--kinds", "small", "file", "tree")
-run(sys.executable, "lab/cycle.py", exe, "--kinds", "tree", "--points",
-    "BeforeCheckpoint", "AfterRename")
+run(sys.executable, "lab/cycle.py", exe, "--kinds", "small")
+run(sys.executable, "lab/cycle.py", exe, "--crash", "--kinds", "file", "tree")

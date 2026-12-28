@@ -416,6 +416,7 @@ pub enum Shutdown {
 /// Deterministic injection points for the offline lab. No paths or payloads.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Point {
+    AfterStageSync,
     BeforeWrite,
     ShortWrite,
     AfterWrite,
