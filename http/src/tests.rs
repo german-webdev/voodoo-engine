@@ -60,7 +60,7 @@ impl Network for Lab {
         self.trace.borrow_mut().lookups.push(host.to_owned());
         self.answers.pop_front().ok_or(Error::Dns)
     }
-    fn connect(&mut self, peer: SocketAddr) -> Result<Stream> {
+    fn connect(&mut self, peer: SocketAddr, _: Deadline) -> Result<Stream> {
         self.trace.borrow_mut().peers.push(peer);
         Ok(Box::new(Peer {
             trace: self.trace.clone(),
@@ -237,7 +237,7 @@ fn sec02_tls_identity_expiry_and_no_fallback() {
 fn http08_redirect_scope() {
     let (roots, server) = certificates("*.example.test", false);
     for code in [301, 302, 303, 307, 308] {
-        let redirect = format!("HTTP/1.1 {code} Redirect\r\nLocation: ../two\r\n\r\n");
+        let redirect = format!("HTTP/1.1 {code} Redirect\r\nLocation: ../two#ignored\r\n\r\n");
         let (mut client, log) = setup(
             &[
                 &redirect,
@@ -293,6 +293,7 @@ fn http08_redirect_scope() {
 fn http08_loops_malformed_and_limits() {
     for (location, err) in [
         ("/start", Error::RedirectLoop),
+        ("/start#part", Error::RedirectLoop),
         ("ftp://b.test", Error::Unsupported),
         ("//127.0.0.1", Error::DeniedAddress),
         ("/one\r\nLocation: /two", Error::Protocol),

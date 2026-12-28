@@ -5,15 +5,17 @@ use url::{Host, Url};
 pub(crate) fn parse(text: &str, base: Option<&Url>) -> Result<Url> {
     if text.is_empty()
         || text.len() > 65536
-        || text.contains(['\\', '#'])
+        || text.contains('\\')
+        || (base.is_none() && text.contains('#'))
         || text.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(Error::InvalidUrl);
     }
-    let url = Url::options()
+    let mut url = Url::options()
         .base_url(base)
         .parse(text)
         .map_err(|_| Error::InvalidUrl)?;
+    url.set_fragment(None);
     if !matches!(url.scheme(), "http" | "https") {
         return Err(Error::Unsupported);
     }

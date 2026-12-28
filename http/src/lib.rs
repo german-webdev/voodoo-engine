@@ -1,5 +1,7 @@
 //! Single-use HTTP/1.1 connections. No ambient proxies, automatic redirects or retries.
+mod direct;
 mod policy;
+use direct::{Deadline, Direct};
 #[cfg(test)]
 mod tests;
 use policy::{Policy, name, parse};
@@ -7,9 +9,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_typ
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Duration,
 };
 use url::{Position, Url};
 use zeroize::Zeroizing;
@@ -21,6 +22,7 @@ pub enum Error {
     Unsupported,
     DeniedAddress,
     Dns,
+    Timeout,
     Connection,
     Tls,
     Protocol,
@@ -36,7 +38,7 @@ type Stream = Box<dyn Wire>;
 
 trait Network {
     fn lookup(&mut self, host: &str, port: u16) -> Result<Vec<IpAddr>>;
-    fn connect(&mut self, address: SocketAddr) -> Result<Stream>;
+    fn connect(&mut self, address: SocketAddr, deadline: Deadline) -> Result<Stream>;
 }
 
 // Keep the provider local to the client (no change to the host's process defaults).
@@ -44,28 +46,6 @@ trait Network {
 #[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
-}
-
-struct Direct;
-impl Network for Direct {
-    fn lookup(&mut self, host: &str, port: u16) -> Result<Vec<IpAddr>> {
-        policy::resolve(host, port)
-    }
-    fn connect(&mut self, address: SocketAddr) -> Result<Stream> {
-        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(10))
-            .map_err(|_| Error::Connection)?;
-        let timeout = Some(Duration::from_secs(15));
-        socket
-            .set_read_timeout(timeout)
-            .map_err(|_| Error::Connection)?;
-        socket
-            .set_write_timeout(timeout)
-            .map_err(|_| Error::Connection)?;
-        if socket.peer_addr().map_err(|_| Error::Connection)? != address {
-            return Err(Error::DeniedAddress);
-        }
-        Ok(Box::new(socket))
-    }
 }
 
 /// One request in flight per client. Dropping a response closes its connection.
@@ -77,7 +57,8 @@ pub struct Client {
 
 #[derive(Default)]
 pub struct Request<'a> {
-    pub authorization: Option<&'a str>,
+    #[cfg(test)]
+    authorization: Option<&'a str>,
     pub range: Option<u64>,
     pub if_range: Option<&'a str>,
 }
@@ -172,12 +153,16 @@ impl Client {
 
     pub fn get(&mut self, input: &str, mut request: Request<'_>) -> Result<Response<'_>> {
         let mut url = parse(input, None)?;
+        #[cfg(test)]
         if request
             .authorization
             .is_some_and(|v| !valid(v) || url.scheme() != "https")
-            || request
-                .if_range
-                .is_some_and(|v| !valid(v) || request.range.is_none())
+        {
+            return Err(Error::Credentials);
+        }
+        if request
+            .if_range
+            .is_some_and(|v| !valid(v) || request.range.is_none())
         {
             return Err(Error::Credentials);
         }
@@ -193,7 +178,8 @@ impl Client {
                 .policy
                 .approve(&url, |h, p| self.network.lookup(h, p))?;
             let tls_name = ServerName::try_from(name(&url)?).map_err(|_| Error::InvalidUrl)?;
-            let tcp = self.network.connect(dest)?;
+            let deadline = Deadline::new();
+            let tcp = self.network.connect(dest, deadline.clone())?;
             let mut io: Stream = if url.scheme() == "https" {
                 let tls = ClientConfig::builder_with_provider(provider())
                     .with_safe_default_protocol_versions()
@@ -220,6 +206,7 @@ impl Client {
                 &url[Position::BeforeHost..Position::AfterPort]
             )
             .map_err(|_| Error::Protocol)?;
+            #[cfg(test)]
             if let Some(v) = request.authorization {
                 write!(&mut *head, "Authorization: {v}\r\n").map_err(|_| Error::Protocol)?;
             }
@@ -234,6 +221,7 @@ impl Client {
                 .and_then(|_| io.flush())
                 .map_err(|_| Error::Connection)?;
             let response = read_head(io, url)?;
+            deadline.headers_complete();
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
             }
@@ -242,6 +230,7 @@ impl Client {
                 std::str::from_utf8(location).map_err(|_| Error::InvalidUrl)?,
                 Some(&response.url),
             )?;
+            #[cfg(test)]
             if url.origin() != response.url.origin() {
                 request.authorization = None;
             }
