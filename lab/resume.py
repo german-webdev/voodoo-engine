@@ -274,6 +274,7 @@ def crashes(s, work):
         for block in iter(lambda: f.read(M), b""):
             sha.update(block)
         assert sha.hexdigest() == digest
+    print("PERF-04 overlaps", json.dumps(overhead), flush=True)
     print("PERF-04", sys.platform, len(journal), "writes", "30 kills, graceful overlap", overhead[0],
           "max crash overlap", max(overhead), "union", union, "total extra body", sum(overhead), digest, flush=True)
 

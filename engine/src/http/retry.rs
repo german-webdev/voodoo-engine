@@ -56,6 +56,8 @@ impl Budget<'_> {
         if self.spent >= self.limit {
             return Err(Failure::Transport(e));
         }
+        #[cfg(feature = "lab-metrics")]
+        metrics::retry();
         self.spent += 1;
         while until > now() {
             if stop() {

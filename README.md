@@ -1,6 +1,6 @@
 # Voodoo Engine
 
-A Rust transfer library and the `voodoo` command for single-file HTTP and HTTPS downloads. The [first public alpha](https://github.com/german-webdev/voodoo-engine/releases/tag/v0.2.0-alpha.1) is available for Windows and Ubuntu x64. This branch targets v0.3.0. The package version identifies development builds.
+A Rust transfer library and the `voodoo` command for single-file HTTP and HTTPS downloads. The [v0.3.0-alpha.1 packages](https://github.com/german-webdev/voodoo-engine/releases/tag/v0.3.0-alpha.1) are available for Windows and Ubuntu x64. The v0.4.0 milestone measures this build. The CLI version and transfer defaults are unchanged.
 
 ## Build and try the CLI
 

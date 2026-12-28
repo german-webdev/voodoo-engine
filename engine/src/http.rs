@@ -1,4 +1,7 @@
 //! Blocking HTTP adapter for one idle engine owner. No source URL is persisted.
+#[cfg(feature = "lab-metrics")]
+#[doc(hidden)]
+pub mod metrics;
 mod names;
 mod parallel;
 mod progress;

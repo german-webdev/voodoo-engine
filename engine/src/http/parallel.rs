@@ -105,6 +105,8 @@ impl Wave {
     ) -> ve_http::Result<()> {
         let wait = Instant::now();
         let (credit, rx) = mpsc::sync_channel(1);
+        #[cfg(feature = "lab-metrics")]
+        let _pending = metrics::Pending::acquire(data.len());
         tx.send(Block {
             owner,
             offset,
