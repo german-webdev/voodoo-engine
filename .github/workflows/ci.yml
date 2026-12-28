@@ -109,7 +109,14 @@ jobs:
       - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
       - run: cargo fetch --locked
       - run: rustup target add aarch64-linux-android --toolchain 1.94.1
-      - run: sdkmanager "ndk;28.2.13676358"
+      - name: Ensure the pinned Android NDK is installed
+        shell: bash
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Missing Android SDK}}"
+          ndk=28.2.13676358
+          if [[ ! -f "$sdk/ndk/$ndk/source.properties" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" "ndk;$ndk"
+          fi
       - run: cargo tree --frozen -p voodoo-engine --target aarch64-linux-android
       - run: python3 tools/android.py
       - id: evidence
