@@ -1,0 +1,236 @@
+//! Evaluation boundary only. One owner per profile, one task generation per session.
+//! No backend handles, raw events, paths from resume data or secrets cross into logs.
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    V1,
+    V2,
+    Hybrid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Tcp,
+    Utp,
+    Mixed,
+}
+
+pub struct Capabilities {
+    pub build: String,
+    pub features: Vec<String>,
+    pub metainfo: Vec<Format>,
+    pub magnets: Vec<Format>,
+    pub transports: Vec<Transport>,
+    pub private_isolation: bool,
+    pub metadata_only: bool,
+    pub selection: bool,
+    pub recheck: bool,
+    pub confined_storage: bool,
+    pub versioned_resume: bool,
+    pub independent_upload: bool,
+    pub read_only_seed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Privacy {
+    Unknown,
+    Public,
+    Private,
+}
+
+/// Consent belongs to a single source generation. Replacing it resets to Silent.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Discovery {
+    #[default]
+    Silent,
+    Tracker(u32),
+    Public {
+        dht: bool,
+        pex: bool,
+    },
+}
+
+impl Discovery {
+    /// A tracker index denotes exactly one approved endpoint of this source.
+    /// On late private metadata, drain public activity and report prior exposure.
+    pub fn authorize(self, privacy: Privacy, trackers: u32) -> Result<Self, Error> {
+        match self {
+            Self::Public { .. } if privacy == Privacy::Private => Err(Error::PrivateConflict),
+            Self::Tracker(i) if i >= trackers => Err(Error::Blocked),
+            _ => Ok(self),
+        }
+    }
+}
+
+pub struct Limits {
+    pub metadata_bytes: usize,
+    pub files: usize,
+    pub pieces: usize,
+    pub path_bytes: usize,
+    pub payload_bytes: u64,
+}
+
+pub struct File {
+    pub id: u32,
+    pub components: Vec<String>,
+    pub bytes: u64,
+}
+
+pub struct Manifest {
+    pub id: [u8; 32],
+    pub format: Format,
+    pub private: bool,
+    pub files: Vec<File>,
+    pub trackers: Vec<Vec<String>>,
+}
+
+pub struct Selection {
+    pub manifest: [u8; 32],
+    pub files: Vec<u32>,
+}
+
+#[derive(Default)]
+pub enum Seed {
+    #[default]
+    Off,
+    UntilStopped,
+    Timed(NonZeroU64),
+    Ratio(NonZeroU32),
+    FirstOf {
+        seconds: NonZeroU64,
+        ratio_milli: NonZeroU32,
+    },
+}
+
+pub struct Policy {
+    pub discovery: Discovery,
+    pub transport: Transport,
+    pub seed: Seed,
+    /// None disables payload upload, including during download.
+    pub upload_bytes_per_second: Option<NonZeroU64>,
+}
+
+pub struct Resume {
+    pub build: String,
+    pub version: u32,
+    pub blob: Vec<u8>,
+}
+
+pub struct Grant<'a> {
+    pub task: u64,
+    pub epoch: u64,
+    pub staging_root: &'a Path,
+    pub resume: Option<&'a Resume>,
+}
+
+pub struct Sample {
+    pub verified_selected: u64,
+    pub uploaded: u64,
+    pub seed_seconds: u64,
+    pub peers: u32,
+    pub state: State,
+}
+
+pub enum State {
+    Ready,
+    Running,
+    Paused,
+    Checking,
+    Stalled,
+    Verified,
+    Seeding,
+    SeedStopped(Stop),
+}
+
+pub enum Stop {
+    Disabled,
+    Time,
+    Ratio,
+    Manual,
+    Changed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Unsupported,
+    Invalid,
+    Blocked,
+    PrivateConflict,
+    Cancelled,
+    Storage,
+    Unconfirmed,
+}
+
+/// The host serializes commands. Implementations must also observe cancellation
+/// during blocking operations and reject unsupported policy before doing I/O.
+pub trait BtBackend {
+    fn capabilities(&self) -> Capabilities;
+    /// Local, bounded and offline. Preserve canonical identity and exclude pad files.
+    fn inspect(&self, torrent: &[u8], limits: &Limits) -> Result<Manifest, Error>;
+    /// Match all exact topics and stop before any payload requests.
+    fn resolve(
+        &mut self,
+        magnet: &str,
+        limits: &Limits,
+        discovery: Discovery,
+        cancel: &AtomicBool,
+    ) -> Result<Manifest, Error>;
+    /// Bind an inspected manifest to one generation. Leave work paused.
+    fn prepare(
+        &mut self,
+        manifest: &Manifest,
+        selection: Selection,
+        grant: Grant<'_>,
+        policy: Policy,
+    ) -> Result<Box<dyn Session>, Error>;
+}
+
+pub trait Session {
+    fn select_paused(&mut self, selection: Selection) -> Result<(), Error>;
+    fn run(&mut self, epoch: u64) -> Result<(), Error>;
+    fn sample(&self) -> Result<Sample, Error>;
+    /// Drain sockets, callbacks and writes before acknowledging.
+    fn pause(&mut self) -> Result<(), Error>;
+    /// None requires a full recheck. A blob never grants paths or peer access.
+    fn checkpoint(&mut self) -> Result<Option<Resume>, Error>;
+    fn recheck(&mut self, cancel: &AtomicBool) -> Result<(), Error>;
+    fn seed_read_only(&mut self, published_root: &Path) -> Result<(), Error>;
+    fn stop_seed(&mut self) -> Result<(), Error>;
+    /// Retain the grant on failure. Only success permits owner teardown.
+    fn shutdown(&mut self) -> Result<(), Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn discovery_is_source_scoped() {
+        let public = Discovery::Public {
+            dht: true,
+            pex: true,
+        };
+        for privacy in [Privacy::Unknown, Privacy::Private, Privacy::Public] {
+            assert_eq!(
+                Discovery::default().authorize(privacy, 1),
+                Ok(Discovery::Silent)
+            );
+            assert_eq!(
+                Discovery::Tracker(1).authorize(privacy, 1),
+                Err(Error::Blocked)
+            );
+            assert_eq!(
+                Discovery::Tracker(0).authorize(privacy, 1),
+                Ok(Discovery::Tracker(0))
+            );
+        }
+        assert_eq!(
+            public.authorize(Privacy::Private, 1),
+            Err(Error::PrivateConflict)
+        );
+        assert_eq!(public.authorize(Privacy::Unknown, 0), Ok(public));
+        assert!(matches!(Seed::default(), Seed::Off));
+    }
+}
