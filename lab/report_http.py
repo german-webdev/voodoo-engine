@@ -85,6 +85,8 @@ def summarize(attempts, profile):
             max_rss=max(r["rss"] for r in measured), max_handles=max(r["handles"] for r in measured),
             peak_per_origin=max(r["peak"] for r in measured),
             max_extra=max(r["server_sent"] - r["client_written"] for r in measured),
+            reassigned_attempts=sum(r["requests"] > profile["jobs"] * (1+PLAN["parallel"])
+                                    for r in measured) if mode == "adaptive" else None,
             missed_polls=sum(r["missed"] for r in measured), max_lag_us=max(r["lag_us"] for r in measured))
     for base, other in [("one", "fixed"), ("fixed", "adaptive")]:
         result[f"{other}/{base}"] = paired(times[base], times[other], PLAN["bootstrap"], PLAN["seed"])

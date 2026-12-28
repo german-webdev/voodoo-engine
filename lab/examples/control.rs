@@ -68,10 +68,11 @@ fn main() {
             .collect();
         issue(&mut engine, Command::AddBatch(tasks));
     }
-    let mut samples = HashMap::<Id, Instant>::new();
+    let mut samples = HashMap::<Id, (u64, Instant)>::new();
     let mut receipts = vec![];
     let mut pauses = vec![];
     let mut ages = vec![];
+    let mut including_idle = vec![];
     let mut lags = vec![];
     let mut held = None;
     let mut peak = 0;
@@ -87,7 +88,7 @@ fn main() {
         assert_eq!(running.len(), active);
         // Oldest published progress first. Supply two independent blocks
         // per command and leave their credits occupied across the call.
-        running.sort_by_key(|t| samples.get(&t.id));
+        running.sort_by_key(|t| samples.get(&t.id).map(|(_, when)| *when));
         let mut blocks = Vec::new();
         for task in &running[..2] {
             let lease = engine.lease(task.id).unwrap();
@@ -112,8 +113,12 @@ fn main() {
         let sent = Instant::now();
         lags.push(us(sent.saturating_duration_since(target)));
         for t in &running {
-            if let Some(sample) = samples.get(&t.id) {
-                ages.push(us(sent.duration_since(*sample)));
+            if let Some((epoch, sample)) = samples.get(&t.id) {
+                let age = us(sent.duration_since(*sample));
+                including_idle.push(age);
+                if *epoch == t.epoch {
+                    ages.push(age);
+                }
             }
         }
         let call = Instant::now();
@@ -132,7 +137,7 @@ fn main() {
         for t in &running[..2] {
             let next = after.tasks.iter().find(|item| item.id == t.id).unwrap();
             assert!(next.durable > t.durable);
-            samples.insert(t.id, now);
+            samples.insert(t.id, (t.epoch, now));
         }
         if (i + 1) % 600 == 0 {
             eprintln!("{} receipts in {} ms", i + 1, start.elapsed().as_millis());
@@ -147,6 +152,7 @@ fn main() {
         json!({
             "smoke":smoke,"rows":rows,"active":active,"elapsed_us":us(elapsed),"receipts":receipts.len(),
             "receipt_p95_us":quantile(&receipts,95),"receipt_p99_us":quantile(&receipts,99),
+            "with_idle_p95_us":quantile(&including_idle,95),
             "age_p95_us":quantile(&ages,95),"age_samples":ages.len(),
             "pause_p95_us":quantile(&pauses,95),"pauses":pauses.len(),"timeouts":0,
             "max_command_depth":1,"peak_credits":peak,"credits_left":0,

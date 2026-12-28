@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 from profile_http import MIB, PLAN, verify_file
-from qualify import schedule, trace
+from qualify import MARKER, audit, check_outputs, schedule, trace
+from hashlib import sha256
 from report_http import load, paired, rank, summarize, validate
 
 
@@ -41,6 +42,27 @@ class Qualification(unittest.TestCase):
             path.write_text("# win32 3.13 wrong wrong smoke\n")
             self.assertRaises(ValueError, load, path)
             self.assertRaises(ValueError, verify_file, path, PLAN["fixtures_mib"]["25"])
+
+    def test_concurrent_exit_is_per_job(self):
+        with tempfile.TemporaryDirectory() as work:
+            jobs = [Path(work)/str(i) for i in range(2)]
+            for root in jobs:
+                (root/"out").mkdir(parents=True)
+                (root/"out"/"control").write_bytes(MARKER)
+            (jobs[0]/"out"/"object").write_bytes(b"ok")
+            (jobs[0]/"log").write_text(
+                '{"event":"written","write":{"write_id":1,"start":0,"end":2}}\n'
+                '{"event":"completed","task":{"verified":true}}\n')
+            (jobs[1]/"log").write_text('{"event":"blocked","detail":"completed"}\n')
+            codes = [0, 3]
+            issues = check_outputs(jobs, codes, sha256(b"ok").hexdigest())
+            self.assertEqual(audit(jobs, codes, issues, 2), 2)
+            self.assertEqual(issues, [[], ["exit-3"]])
+            (jobs[1]/"log").write_text('{"event":"completed"}\n')
+            (jobs[1]/"out"/"control").write_bytes(b"changed")
+            issues = check_outputs(jobs, codes, sha256(b"ok").hexdigest())
+            audit(jobs, codes, issues, 2)
+            self.assertEqual(issues, [[], ["sentinel-damaged", "exit-3", "false-completion"]])
 
     def test_coverage_and_terminal_event(self):
         def written(i, start, end):

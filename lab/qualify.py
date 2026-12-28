@@ -78,9 +78,52 @@ def observe(processes, paths, usage, start, deadline, result):
         if all(p.returncode is not None for p in processes):
             break
         sleep(max(0, start+slot*tick-monotonic()))
-    require(all(p.returncode == 0 for p in processes), "exit")
-    require("publish_us" in result, "no publication")
     result["cpu_us"] = usage.cpu_us()
+
+
+def check_outputs(paths, codes, digest):
+    """Check every output even when a sibling failed or the observer timed out."""
+    errors = []
+    for root, code in zip(paths, codes, strict=True):
+        issues = []
+        out = root/"out"
+        marker = out/"control"
+        try:
+            if marker.is_symlink() or marker.read_bytes() != MARKER:
+                issues.append("sentinel-damaged")
+        except OSError:
+            issues.append("sentinel-missing")
+        if code:
+            issues.append(f"exit-{code}")
+            if (out/"object").exists():
+                issues.append("unexpected-publication")
+        else:
+            try:
+                require(sorted(p.name for p in out.iterdir()) == ["control", "object"], "tree")
+                verify_file(out/"object", digest)
+            except (OSError, ValueError):
+                issues.append("invalid-output")
+        errors.append(issues)
+    return errors
+
+
+def audit(paths, codes, issues, size):
+    written = 0
+    for root, code, problems in zip(paths, codes, issues, strict=True):
+        log = root/"log"
+        if code or "invalid-output" in problems:
+            for line in log.read_bytes().splitlines():
+                try:
+                    if json.loads(line).get("event") == "completed":
+                        problems.append("false-completion")
+                except (ValueError, AttributeError):
+                    problems.append("invalid-event")
+        if not code:
+            try:
+                written += trace(log, size)
+            except (ValueError, KeyError, TypeError, IndexError):
+                problems.append("invalid-trace")
+    return written
 
 
 def attempt(exe, data, digest, profile, index, mode):
@@ -89,7 +132,7 @@ def attempt(exe, data, digest, profile, index, mode):
     tail = profile["name"] == "tail"
     row = dict(profile=profile["name"], round=index, mode=mode, result="ok")
     with tempfile.TemporaryDirectory() as work, origins(jobs, data, split, tail) as servers:
-        paths, processes = [], []
+        paths, processes, errors = [], [], []
         with ExitStack() as stack:
             usage = Usage()
             stack.callback(usage.close)
@@ -115,41 +158,42 @@ def attempt(exe, data, digest, profile, index, mode):
                     usage.add(p.pid)
                 row["launch_us"] = round((monotonic()-start)*1e6)
                 observe(processes, paths, usage, start, deadline, row)
-                for root in paths:
-                    out = root/"out"
-                    require(sorted(p.name for p in out.iterdir()) == ["control", "object"], "tree")
-                    verify_file(out/"object", digest)
-                row["verified_us"] = round((monotonic()-start)*1e6)
-                if monotonic() >= deadline:
-                    raise TimeoutError("deadline")
-                row["client_written"] = sum(trace(d/"log", len(data)) for d in paths)
-                if tail:
-                    offset, when = servers[0].slow_at
-                    row.update(tail_offset=offset, tail_us=round((when-start)*1e6))
             except Exception as error:
-                row["result"] = type(error).__name__
-                row.pop("verified_us", None)
-                print("failed", row["profile"], index, mode, row["result"], flush=True)
+                errors.append(type(error).__name__)
             finally:
                 for p in processes:
                     if p.poll() is None:
                         p.kill()
                     p.wait(timeout=10)
-        for root, p in zip(paths, processes):
-            marker = root/"out"/"control"
-            if not marker.is_file() or marker.is_symlink() or marker.read_bytes() != MARKER:
-                row["result"] = "sentinel-damaged"
-            if (p.returncode or row["result"] in {"ValueError", "JSONDecodeError"}) and b'"completed"' in (root/"log").read_bytes():
-                row["result"] = "false-completion"
+        launched = paths[:len(processes)]
+        codes = [p.returncode for p in processes]
+        issues = check_outputs(launched, codes, digest)
+        row["verified_us"] = round((monotonic()-start)*1e6)
+        if monotonic() >= deadline and "TimeoutError" not in errors:
+            errors.append("TimeoutError")
+        row["client_written"] = audit(launched, codes, issues, len(data))
+        errors.extend(f"job{i}-{error}" for i, group in enumerate(issues) for error in group)
+        if "publish_us" not in row:
+            errors.append("no-publication")
+        if tail:
+            if servers[0].slow_at:
+                offset, when = servers[0].slow_at
+                row.update(tail_offset=offset, tail_us=round((when-start)*1e6))
+            else:
+                errors.append("missing-tail")
         for server in servers:
             with server.cv:
                 if not server.cv.wait_for(lambda: not server.active, 5) or server.errors:
-                    row["result"] = "fixture-error"
+                    errors.append("fixture-error")
         row.update(requests=sum(s.requests for s in servers), peak=max(s.peak for s in servers),
                    server_sent=sum(s.sent for s in servers),
                    disconnects=sum(s.disconnects for s in servers))
-        if row["result"] == "ok" and row["server_sent"] < row["client_written"]:
-            row["result"] = "short-log"
+        if row["server_sent"] < row["client_written"]:
+            errors.append("short-log")
+        if errors:
+            row["result"] = "|".join(errors)
+            row.pop("verified_us", None)
+            print("failed", row["profile"], index, mode, row["result"], flush=True)
         return row
 
 

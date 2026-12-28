@@ -16,6 +16,19 @@ from profile_http import PLAN, PLAN_SHA, fixture, origins, require, verify_file
 P = PLAN["soak"]
 
 
+def os_peak(p, mem):
+    if sys.platform == "win32":
+        return mem.peak_wset
+    # Linux reports the resident high water in KiB.
+    try:
+        for line in Path(f"/proc/{p.pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except FileNotFoundError:
+        pass
+    return None
+
+
 def verify(stream, root, digest):
     counts = [0] * P["lanes"]
     metrics = None
@@ -74,7 +87,7 @@ def run(exe, smoke):
                     except psutil.NoSuchProcess:
                         break
                     samples.append((elapsed, m.rss, private, handles, sum(s.active for s in servers),
-                                    getattr(m, "peak_wset", None), cpu.user+cpu.system))
+                                    os_peak(p, m), cpu.user+cpu.system))
                     if int(elapsed)//60 > int(next_tick*tick)//60 or next_tick % 600 == 0:
                         print("sample", round(elapsed, 2), samples[-1][1:5],
                               [s.requests for s in servers], [s.disconnects for s in servers], flush=True)
@@ -92,19 +105,25 @@ def run(exe, smoke):
                     for s, n in zip(servers, counts)), "server mismatch")
     rows = [r for r in samples if warm <= r[0] < end]
     width = min(duration/2, 300)
-    first = median(r[1] for r in rows if r[0] < warm + width)
-    last = median(r[1] for r in rows if r[0] >= end - width)
+    early = [r[1] for r in rows if r[0] < warm + width]
+    late = [r[1] for r in rows if r[0] >= end - width]
+    require(early and late and len(rows) > 1, "empty observation window")
+    first, last = median(early), median(late)
+    gap = max(b[0]-a[0] for a, b in zip(rows, rows[1:]))
+    complete = (len(rows) == round(duration/tick) and len(early) == len(late) == round(width/tick)
+                and gap <= 2*tick and rows[-1][5] is not None)
     return dict(plan=PLAN_SHA, smoke=smoke, system=sys.platform, psutil=psutil.__version__,
                 probe=sha256(exe.read_bytes()).hexdigest(), verified=counts, unfinished_lanes=remaining,
                 parallel=metrics, seconds=duration, requests=sum(s.requests for s in servers),
                 disconnects=sum(s.disconnects for s in servers),
                 extra_sent=sum(s.sent for s in servers)-sum(counts)*len(data), samples=len(rows), missed=round(duration/tick)-len(rows),
+                coverage_complete=complete, first_count=len(early), last_count=len(late),
                 first=first, last=last, drift=last-first, max_resident=max(r[1] for r in rows),
                 peak_os=rows[-1][5], max_private=max(r[2] for r in rows),
                 max_handles=max(r[3] for r in rows), final_handles=rows[-1][3],
                 max_active=max(r[4] for r in rows), median_active=median(r[4] for r in rows),
                 cpu_s=round(rows[-1][6]-rows[0][6], 3),
-                max_gap_s=round(max(b[0]-a[0] for a, b in zip(rows, rows[1:])), 3))
+                max_gap_s=round(gap, 3))
 
 
 if __name__ == "__main__":
