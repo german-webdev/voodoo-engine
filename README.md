@@ -1,19 +1,53 @@
 # Voodoo Engine
 
-A standalone Rust library for managing transfers. The current prototype accepts offline blocks from its caller, writes them to disk, resumes a verified prefix and publishes a complete file or a fixed three-file tree without replacing an existing object.
+A Rust transfer library and the `voodoo` command for single-file HTTP and HTTPS downloads. The development version targets the first alpha of v0.2.0. No release is implied by the package version.
 
-## Scope
+## Build and try the CLI
+
+Use Rust 1.94.1 and a native C compiler. From the repository root, prepare dependencies once with `cargo fetch --locked`. The remaining build and tests run from that cache.
+
+```sh
+cargo build --frozen -p voodoo
+cargo test --frozen -p ve-http
+cargo test --frozen -p voodoo-engine --features http
+python -B lab/http_cycle.py target/debug/voodoo
+```
+
+On Windows use `target/debug/voodoo.exe` for the last command. The fixture binds only to 127.0.0.1 and pins the command to its temporary port.
+
+```sh
+voodoo --help http
+voodoo https://example.org/archive.zip -d .
+voodoo --http --out download
+voodoo list --json
+voodoo resume 1 --http
+voodoo batch --json
+```
+
+Arguments are visible to other processes. Use `--http` for private input and all URLs with a query. Batch reads one JSON object per line from a trusted pipe and emits NDJSON. Supported operations include `{"command":"get","url":"https://example.org/file","out":"example"}`, `{"command":"list"}` and `{"command":"resume","id":1,"url":"https://example.org/file"}`. Unsupported handlers include FTP, SFTP, HLS, DASH and BitTorrent. A playlist fetched over HTTP remains a single file.
+
+Use a trusted local directory where another process cannot replace staging files. Unix publication checks identity on both sides of the no-replace rename. It cannot exclude a hostile writer running as the same user. The private profile defaults to `.voodoo` below the working directory. Supply the same `--profile`, existing output directory and source again to resume. Input URLs stay in memory. The profile stores file identities, progress, checksums and final names. Use non-sensitive output names. A graceful interruption preserves a hidden partial file. Resume retrieves the representation from zero and compares the stored prefix before appending. Efficient cross-process range resumption is future work.
+
+The optional `http` feature exposes `Engine::download_http` and `Engine::http_list`. HTTP runs synchronously under the idle profile owner with a separate checksummed table. It supports one transfer and one stream at a time, up to 8 GiB and 16 response segments. `-x` and `-j` set upper bounds. The rate limit covers body bytes. The engine verifies staged bytes before no-replace publication. Only a matching `--checksum` with 64 hexadecimal SHA-256 digits sets `verified`. The default collision policy adds a number before the extension. With `--conflict ask`, resolve the name explicitly before retrying.
+
+Exit codes are 0 for success, 2 for invalid input or unsupported operations, 3 for incomplete work, 4 for an occupied profile, 5 for recovery or shutdown failures and 130 for interruption. Interrupt handling is cooperative between reads and writes. Network timeouts can delay shutdown.
+
+## Local packaging
+
+Build with `cargo build --frozen --release -p voodoo`, then run `python tools/package.py` on the target x64 system. Packages under `target/packages` are unsigned. On Windows extract the ZIP and run `.\\install.ps1` in Windows PowerShell to add the per-user command, then open a fresh terminal. Run `.\\install.ps1 -Uninstall` from the extracted directory to remove it. On Ubuntu build the Debian package on the oldest supported system and use `sudo dpkg -i ./target/packages/voodoo-0.2.0-alpha.1-amd64.deb` and `sudo dpkg --purge voodoo-engine`. The CI installation tests use disposable machines. Keep profiles and downloads outside the program directory.
+
+## Offline queue
 
 - One writer per private profile. API v1 includes versioned requests, replayable receipts, queue order, priority, pause, cancellation, snapshots and bounded event replay.
 - The host acquires a lease before reading a block. A worker synchronizes payload bytes before the owner commits progress. The host drives completion with `poll` or `drain`.
 - After reopening, unfinished transfers wait for explicit action. Recovery verifies committed ranges and reconciles interrupted publication. Inspect the final name through `inspect_local`.
-- Use only a new, empty, local test directory. Output layouts and root slots are fixed for the lab. Secrets are memory-only. There is no management listener, background service, BitTorrent implementation or installable CLI.
+- Use only a new, empty, local test directory. Output layouts and root slots are fixed for the lab. Secrets are memory-only. There is no management listener, background service, or BitTorrent implementation.
 
 ## HTTP transport
 
-The standalone `ve-http` crate provides a blocking HTTP/1.1 GET with single-use connections. The default public policy filters the entire resolver answer and connects to one approved IP. HTTPS verifies the original host against the bundled WebPKI roots. Redirects repeat admission, stop after five hops and clear range state across resources. Arbitrary authorization is unavailable. The separate loopback policy permits only 127.0.0.1 on one explicit port. Neither mode reads proxy variables, follows redirects in a lower layer or retries failed connections. Errors report categories without the URL. The transport exposes raw response bodies. File framing and verification are still pending.
+The standalone `ve-http` crate provides a blocking HTTP/1.1 GET with single-use connections. The default public policy filters the entire resolver answer and connects to one approved IP. HTTPS verifies the original host against the bundled WebPKI roots. Redirects repeat admission, stop after five hops and clear range state across resources. Arbitrary authorization is unavailable. The separate loopback policy permits only 127.0.0.1 on one explicit port. Neither mode reads proxy variables, follows redirects in a lower layer or retries failed connections. Errors report categories without the URL. The transfer layer validates framing, byte ranges and strong validators before joining responses. Close-delimited transfers require an expected checksum. Chunk extensions and trailers are unsupported.
 
-Run `cargo test --frozen -p ve-http` for the injected DNS and TLS cases. On a disposable Ubuntu runner with iproute2, util-linux and strace, `bash tools/isolated.sh` creates a loopback-only network namespace with sudo, drops privileges and checks actual socket destinations. A private mount supplies the local DNS server. Only the isolated loopback interface carries the synthetic IP. The observer must see the blocked control and three approved connections. DNS waits up to 10 seconds, with at most 16 live lookups. Each hop allows 20 seconds from connection setup through headers, then a 15-second idle timeout per socket operation on the body.
+Run `cargo test --frozen -p ve-http` for the injected DNS and TLS cases. On a disposable Ubuntu runner with iproute2, util-linux and strace, `bash tools/isolated.sh` creates a loopback-only network namespace with sudo, drops privileges and checks actual socket destinations. A private mount supplies the local DNS server. Only the isolated loopback interface carries the synthetic IP. The observer must see the blocked control and three approved connections. DNS waits up to 5 seconds, with at most 16 live lookups. Each hop allows 20 seconds from connection setup through headers, then a 5-second idle timeout per socket operation on the body.
 
 ## Local verification
 

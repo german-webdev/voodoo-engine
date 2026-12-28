@@ -199,3 +199,31 @@ impl Store {
         Ok(out)
     }
 }
+
+#[cfg(feature = "http")]
+impl Store {
+    pub(crate) fn http_list(&self) -> Result<Vec<crate::http::Record>> {
+        self.0.execute_batch(
+            "CREATE TABLE IF NOT EXISTS http_downloads(id INTEGER PRIMARY KEY, body BLOB NOT NULL)",
+        )?;
+        let mut stmt = self
+            .0
+            .prepare("SELECT id, body FROM http_downloads ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        let mut out = vec![];
+        while let Some(row) = rows.next()? {
+            let item: crate::http::Record = decode(row.get(1)?)?;
+            if row.get::<_, i64>(0)? != item.view.id as i64 || item.view.id != out.len() as u64 + 1
+            {
+                return Err(Error::CorruptStore);
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+    pub(crate) fn http_save(&self, item: &crate::http::Record) -> Result<()> {
+        self.0.execute("INSERT INTO http_downloads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            params![i64::try_from(item.view.id).map_err(|_|Error::CorruptStore)?,encode(item)?])?;
+        Ok(())
+    }
+}

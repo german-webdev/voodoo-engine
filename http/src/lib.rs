@@ -1,7 +1,9 @@
 //! Single-use HTTP/1.1 connections. No ambient proxies, automatic redirects or retries.
 mod direct;
 mod policy;
+mod transfer;
 use direct::{Deadline, Direct};
+pub use transfer::{Hints, MAX_BODY};
 #[cfg(test)]
 mod tests;
 use policy::{Policy, name, parse};
@@ -30,6 +32,10 @@ pub enum Error {
     RedirectLoop,
     RedirectLimit,
     Credentials,
+    Changed,
+    Sink,
+    Limit,
+    Canceled,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) trait Wire: Read + Write {}
@@ -52,6 +58,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub struct Client {
     policy: Policy,
     network: Box<dyn Network>,
+    cancel: fn() -> bool,
     roots: RootCertStore,
 }
 
@@ -139,10 +146,14 @@ fn valid(value: &str) -> bool {
 }
 
 impl Client {
+    pub fn validate(source: &str) -> Result<()> {
+        parse(source, None).map(drop)
+    }
     pub fn public() -> Self {
         Self {
             policy: Policy::Public,
             network: Box::new(Direct),
+            cancel: || false,
             roots: RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
     }
@@ -158,7 +169,19 @@ impl Client {
         })
     }
 
-    pub fn get(&mut self, input: &str, mut request: Request<'_>) -> Result<Response<'_>> {
+    pub fn with_cancel(mut self, check: fn() -> bool) -> Self {
+        self.cancel = check;
+        self
+    }
+    pub fn get(&mut self, input: &str, request: Request<'_>) -> Result<Response<'_>> {
+        self.get_until(input, request, &|| false)
+    }
+    fn get_until(
+        &mut self,
+        input: &str,
+        mut request: Request<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Response<'_>> {
         let mut url = parse(input, None)?;
         #[cfg(test)]
         if request
@@ -181,12 +204,21 @@ impl Client {
             if visited.len() > 6 {
                 return Err(Error::RedirectLimit);
             }
+            if stop() || (self.cancel)() {
+                return Err(Error::Canceled);
+            }
             let dest = self
                 .policy
                 .approve(&url, |h, p| self.network.lookup(h, p))?;
             let tls_name = ServerName::try_from(name(&url)?).map_err(|_| Error::InvalidUrl)?;
-            let deadline = Deadline::new();
+            if stop() || (self.cancel)() {
+                return Err(Error::Canceled);
+            }
+            let deadline = Deadline::new(self.cancel);
             let tcp = self.network.connect(dest, deadline.clone())?;
+            if stop() || (self.cancel)() {
+                return Err(Error::Canceled);
+            }
             let mut io: Stream = if url.scheme() == "https" {
                 let tls = ClientConfig::builder_with_provider(provider())
                     .with_safe_default_protocol_versions()

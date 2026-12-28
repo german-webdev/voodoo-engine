@@ -319,3 +319,168 @@ fn http08_loops_malformed_and_limits() {
     );
     assert_eq!(t.borrow().peers.len(), 6);
 }
+
+fn stream(replies: &[&str], trusted: bool) -> (Result<()>, Vec<u8>, Log) {
+    let (mut client, log) = setup(replies, None);
+    let mut bytes = vec![];
+    let result = client
+        .receive("http://a.test/p", trusted, |b| {
+            bytes.extend_from_slice(b);
+            Ok(())
+        })
+        .map(drop);
+    (result, bytes, log)
+}
+
+#[test]
+fn http01_complete_and_fallback() {
+    for (reply, expected) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ""),
+        (
+            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 2\r\n\r\nab",
+            "ab",
+        ),
+        (
+            "HTTP/1.1 206 OK\r\nContent-Length: 2\r\nContent-Range: bytes 0-1/2\r\n\r\nab",
+            "ab",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n",
+            "ab",
+        ),
+    ] {
+        let (r, bytes, t) = stream(&[reply], false);
+        r.unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+        assert!(t.borrow().requests[0].contains("Range: bytes=0-"));
+    }
+    let close = "HTTP/1.1 200 OK\r\n\r\nab";
+    assert!(stream(&[close], false).0.is_err());
+    let (res, data, _) = stream(&[close], true);
+    res.unwrap();
+    assert_eq!(data, b"ab");
+    for extra in ["", "ETag: W/\"v\"\r\n", "ETag: \"v\"\r\nVary: *\r\n"] {
+        let reply = format!(
+            "HTTP/1.1 206 OK\r\n{extra}Content-Length: 1\r\nContent-Range: bytes 0-0/2\r\n\r\nx"
+        );
+        let (r, data, t) = stream(
+            &[&reply, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"],
+            false,
+        );
+        r.unwrap();
+        assert_eq!(data, b"ab");
+        assert!(!t.borrow().requests[1].contains("Range:"));
+    }
+}
+
+#[test]
+fn http02_bad_framing() {
+    for invalid in [
+        "bytes 1-1/2",
+        "bytes 0-1/1",
+        "bytes 0-0/*",
+        "bytes 0-9/10",
+        "bytes 0--1/2",
+        "bytes -1-0/2",
+        "bytes 0-0/18446744073709551616",
+        "bytes 0-0/1\r\nContent-Range: bytes 0-0/1",
+    ] {
+        let head =
+            format!("HTTP/1.1 206 Bad\r\nContent-Length: 1\r\nContent-Range: {invalid}\r\n\r\nx");
+        let (r, data, _) = stream(&[&head], false);
+        assert!(r.is_err() && data.is_empty());
+    }
+    for head in [
+        "206 Bad\r\nContent-Length: 1",
+        "200 Bad\r\nContent-Length: +1",
+        "200 Bad\r\nContent-Length: 1\r\nTransfer-Encoding: chunked",
+        "200 Bad\r\nContent-Length: 1\r\nContent-Length: 1",
+        "200 Bad\r\nContent-Length: 1\r\nContent-Encoding: gzip",
+        "206 Bad\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/1\r\nContent-Type: multipart/byteranges",
+    ] {
+        let (r, data, _) = stream(&[&format!("HTTP/1.1 {head}\r\n\r\nx")], false);
+        assert!(r.is_err() && data.is_empty());
+    }
+    for bad in [
+        "Content-Length: 2\r\n\r\na",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\na",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\n",
+    ] {
+        assert!(
+            stream(&[&format!("HTTP/1.1 200 OK\r\n{bad}")], false)
+                .0
+                .is_err()
+        )
+    }
+}
+
+#[test]
+fn http02_bounded_short_ranges_and_http08_changed_key() {
+    let first = "HTTP/1.1 206 OK\r\nContent-Range: bytes 0-0/2\r\nETag: \"v\"\r\nContent-Length: 1\r\n\r\na";
+    let last = "HTTP/1.1 206 OK\r\nContent-Range: bytes 1-1/2\r\nETag: \"v\"\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\n\r\n";
+    let (r, b, t) = stream(&[first, last], false);
+    r.unwrap();
+    assert_eq!(b, b"ab");
+    assert!(t.borrow().requests[1].contains("Range: bytes=1-\r\nIf-Range: \"v\""));
+    for next in [
+        last.replace("\"v\"", "\"V\""),
+        last.replace("/2", "/3"),
+        last.replace("1-1", "0-1"),
+        last.replace("1\r\nb", "2\r\nbb"),
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx".into(),
+    ] {
+        let (r, b, _) = stream(&[first, &next], false);
+        assert!(r.is_err());
+        assert_eq!(b, b"a");
+    }
+    let (r, b, t) = stream(
+        &[
+            first,
+            "HTTP/1.1 302 Found\r\nLocation: http://b.test/p\r\n\r\n",
+            last,
+        ],
+        false,
+    );
+    assert_eq!(r, Err(Error::Changed));
+    assert_eq!(b, b"a");
+    assert!(!t.borrow().requests[2].contains("Range:"));
+}
+
+#[test]
+fn http02_size_cap_before_first_byte_and_redirect_cancel() {
+    for head in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 8589934593\r\n\r\nx",
+        "HTTP/1.1 206 OK\r\nContent-Length: 1\r\nETag: \"tag\"\r\nContent-Range: bytes 0-0/18446744073709551615\r\n\r\nx",
+    ] {
+        let (r, data, t) = stream(&[head], false);
+        assert!(r.is_err() && data.is_empty());
+        assert_eq!(t.borrow().peers.len(), 1);
+    }
+    let (mut c, t) = setup(&["HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n", OK], None);
+    let cancel = || !t.borrow().requests.is_empty();
+    let result = c.receive_until("http://a.test/p", false, &cancel, |_| Ok(()));
+    assert_eq!(result.err(), Some(Error::Canceled));
+    assert_eq!(t.borrow().peers.len(), 1);
+}
+
+#[test]
+fn ext01_https_playlist_remains_a_file() {
+    let (roots, server) = certificates("a.test", false);
+    let playlist = "#EXTM3U\nhttps://other.test/segment\n";
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{playlist}",
+        playlist.len()
+    );
+    let (mut client, t) = setup(&[&reply], Some(server));
+    client.roots = roots;
+    let mut data = vec![];
+    client
+        .receive("https://a.test/list.m3u8", false, |b| {
+            data.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(data, playlist.as_bytes());
+    assert_eq!(t.borrow().requests.len(), 1);
+}

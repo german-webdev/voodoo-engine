@@ -59,6 +59,10 @@ jobs:
       - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
       - run: cargo fetch --locked
       - run: python tools/desktop.py
+      - name: Verify the installed CLI from a clean terminal
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -B tools/install_test.py
       - id: evidence
         shell: bash
         run: echo "verified=yes" >> "$GITHUB_OUTPUT"
@@ -76,6 +80,10 @@ jobs:
       - run: cargo fetch --locked
       - run: python3 tools/desktop.py
       - run: bash tools/isolated.sh
+      - name: Verify the installed CLI from a clean terminal
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -B tools/install_test.py
       - id: evidence
         shell: bash
         run: echo "verified=yes" >> "$GITHUB_OUTPUT"

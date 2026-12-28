@@ -41,7 +41,11 @@ mod native {
                 FILE_SHARE_READ
             });
         if delete {
-            o.access_mode(DELETE | FILE_READ_ATTRIBUTES);
+            if dir {
+                o.access_mode(DELETE | FILE_READ_ATTRIBUTES);
+            } else {
+                o.access_mode(DELETE | FILE_GENERIC_READ).share_mode(0);
+            }
         }
     }
     pub fn path(_: &File, p: &Path) -> PathBuf {
@@ -292,11 +296,79 @@ impl Dir {
         native::sync(&self.file)
     }
     pub fn publish(&self, tree: bool, expected: Identity, root: &Self, name: &str) -> Result<()> {
-        let source = self.path.join("payload");
+        self.rename("payload", tree, expected, root, name)
+    }
+    #[cfg(feature = "http")]
+    pub fn publish_part(
+        &self,
+        stage: &str,
+        name: &str,
+        verify: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        let source = self.path.join(stage);
+        let mut file = checked_open(&source, false, false, false, true)?;
+        let expected = identity(&file)?;
+        #[cfg(unix)]
+        let stamp = |f: &File| -> Result<_> {
+            use std::os::unix::fs::MetadataExt;
+            let m = f.metadata()?;
+            Ok((
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mtime(),
+                m.mtime_nsec(),
+            ))
+        };
+        #[cfg(unix)]
+        let before = stamp(&file)?;
+        verify(&mut file)?;
+        // Unix rename uses a name. Recheck that it still denotes the object we
+        // just read. Output directories must exclude hostile concurrent writers.
+        #[cfg(unix)]
+        if identity(&self.file(stage, false, false)?)? != expected || stamp(&file)? != before {
+            return Err(Error::Identity);
+        }
+        native::rename(&file, &source, &self.path.join(name))?;
+        drop(file);
+        if identity(&self.file(name, false, false)?)? != expected {
+            return Err(Error::Identity);
+        }
+        Ok(())
+    }
+    fn rename(
+        &self,
+        from: &str,
+        tree: bool,
+        expected: Identity,
+        root: &Self,
+        name: &str,
+    ) -> Result<()> {
+        let source = self.path.join(from);
         let file = checked_open(&source, tree, false, false, true)?;
         if identity(&file)? != expected {
             return Err(Error::Identity);
         }
         native::rename(&file, &source, &root.path.join(name))
     }
+}
+
+#[cfg(all(test, feature = "http", target_os = "linux"))]
+#[test]
+fn http09_replacement_during_verification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::profile(tmp.path()).unwrap();
+    let source = tmp.path().join("stage");
+    std::fs::write(&source, b"good").unwrap();
+    let result = dir.publish_part("stage", "done", |f| {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(f, &mut bytes)?;
+        assert_eq!(bytes, b"good");
+        std::fs::rename(&source, tmp.path().join("old"))?;
+        std::fs::write(&source, b"evil")?;
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Identity));
+    assert!(!dir.exists("done").unwrap());
+    assert_eq!(std::fs::read(source).unwrap(), b"evil");
 }

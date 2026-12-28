@@ -680,3 +680,53 @@ impl Engine {
         }
     }
 }
+
+#[cfg(feature = "http")]
+impl Engine {
+    /// Initialize a missing profile below an existing directory. Never replace an
+    /// existing profile after a failed open.
+    pub fn http_open(path: &Path, config: Config) -> Result<Self> {
+        if path.try_exists()? {
+            return Self::open(path, config);
+        }
+        let parent = Dir::profile(path.parent().ok_or(Error::UnsafePath)?)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::UnsafePath)?;
+        validate_name(name)?;
+        let dir = parent.child(name, true)?;
+        if Dir::profile(path)?.id()? != dir.id()? {
+            return Err(Error::Identity);
+        }
+        Self::create(path, config)
+    }
+    pub(crate) fn http_rate_cap(&self) -> Option<u64> {
+        self.state.limits.bytes_per_second
+    }
+    pub(crate) fn http_store(&self) -> Result<&Store> {
+        self.ready()?;
+        if self.state.global
+            || self.state.tasks.iter().any(|t| {
+                matches!(
+                    t.view.phase,
+                    Phase::Transferring | Phase::Queued | Phase::Publishing | Phase::Stopping
+                )
+            })
+            || !self.normal.is_empty()
+            || !self.urgent.is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        self.store.as_ref().ok_or(Error::InvalidTransition)
+    }
+    pub(crate) fn http_profile_contains(&self, p: &Path) -> Result<bool> {
+        let id = self.profile.id()?;
+        for component in p.ancestors().take_while(|q| q.parent().is_some()) {
+            if Dir::profile(component)?.id()? == id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
