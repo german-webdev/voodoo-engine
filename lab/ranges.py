@@ -78,6 +78,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if s.mode == "fixed" and slow:
                 assert s.fast.wait(timeout=20)
+            # Cancellation needs a real split even when a busy local writer
+            # suppresses adaptation. Frame a valid short 206 for [1, 7) MiB
+            # of the requested [1, 9) lease. At least 2 MiB must be replanned.
+            # The separate adapt case still requires a heuristic split.
+            if slow and s.mode == "cancel":
+                assert hi == 9*M
+                hi = 7*M
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {lo}-{hi-1}/{len(DATA)}")
             self.send_header("ETag", '"other"' if slow and s.mode == "changed" else '"stable"')
@@ -96,7 +103,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(DATA[:M])
                 return
             if not first and s.mode == "cancel":
-                s.splitting.set()
+                # Hold every successor until interruption. Require two
+                # distinct disjoint owners inside the original slow lease.
+                with s.lock:
+                    tail = sorted(set(s.windows[s.slots:]))
+                    if (len(tail) >= 2 and all(2*M < a < b <= 9*M for a, b in tail)
+                            and all(a[1] <= b[0] for a, b in zip(tail, tail[1:]))):
+                        s.splitting.set()
                 s.release.wait(15)
             if slow and s.mode in ("stall", "adapt", "cancel", "fixed-slow", "rate"):
                 if s.mode == "stall":
@@ -105,11 +118,15 @@ class Handler(BaseHTTPRequestHandler):
                     assert self.rfile.read(1) == b""
                     s.closed.set()
                     return
-                # Sustain slow remote progress across two independent windows.
-                for _ in range(16):
+                # Keep the same 4 MiB paced prefix for all four strategies.
+                # Allow time for a peer to finish and the writer's two-second
+                # pressure guard to clear before sending the remaining burst.
+                self.wfile.write(DATA[lo:lo+5*M//4])
+                lo += 5*M//4
+                for _ in range(44):
                     time.sleep(.32)
-                    self.wfile.write(DATA[lo:lo+M//4])
-                    lo += M//4
+                    self.wfile.write(DATA[lo:lo+M//16])
+                    lo += M//16
             self.wfile.write(memoryview(DATA)[lo:hi])
             if not slow:
                 s.fast.set()
@@ -142,7 +159,8 @@ def check_trace(result, complete):
 
 def execute(slots, mode, root):
     with Server(("127.0.0.1", 0), Handler) as s:
-        s.slots, s.mode = slots, mode
+        cancel = mode in ("cancel", "cancel-fixed")
+        s.slots, s.mode = slots, "cancel" if cancel else mode
         s.live = set()
         s.high = 0
         s.errors, s.windows = [], []
@@ -160,12 +178,14 @@ def execute(slots, mode, root):
             args += ["--limit-rate", str(12*M)]
         if mode in ("adapt", "cancel", "rate"):
             args.append("--adaptive")
-        if mode == "cancel":
+        if cancel:
             flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
             with (root / "trace").open("wb") as stream:
                 p = subprocess.Popen(args, cwd=root, stdout=stream, creationflags=flags)
                 try:
-                    assert s.splitting.wait(25), s.windows
+                    assert s.splitting.wait(25), (p.poll(), s.errors, s.windows)
+                    if mode == "cancel-fixed":
+                        assert sorted(s.windows[slots:]) == [(7*M, 8*M), (8*M, 9*M)], s.windows
                     p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
                     assert p.wait(timeout=12) == 130
                 finally:
@@ -214,7 +234,8 @@ def execute(slots, mode, root):
                 assert s.closed.is_set() and tail[0][0] == 6*M and tail[-1][1] == 9*M
                 assert all(a[1] == b[0] for a,b in zip(tail, tail[1:]))
             if mode == "adapt":
-                assert len(s.windows) > slots and min(lo for lo,hi in s.windows[slots:]) > 2*M, s.windows
+                assert any(2*M < lo < hi < 9*M for lo, hi in s.windows[slots:]), s.windows
+                assert all(2*M < lo < hi <= 9*M for lo, hi in s.windows[slots:]), s.windows
             if mode in ("fixed-slow", "rate"):
                 assert len(s.windows) == slots
         assert s.high == slots and not s.errors, (mode,s.high,s.windows,s.errors)
@@ -237,6 +258,6 @@ if __name__ == "__main__":
     for count in (1, 4, 8, 16):
         with tempfile.TemporaryDirectory() as work:
             execute(count, "fixed", Path(work))
-    for scenario in ("stall", "changed", "drip", "burst", "fixed-slow", "rate", "adapt", "cancel"):
+    for scenario in ("stall", "changed", "drip", "burst", "fixed-slow", "rate", "adapt", "cancel-fixed", "cancel"):
         with tempfile.TemporaryDirectory() as work:
             execute(3, scenario, Path(work))
