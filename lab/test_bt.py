@@ -22,25 +22,29 @@ class Corpus(unittest.TestCase):
                              "a1314ba93a7d2d233bc89fd2e09149f2ae28aa7d0e7dcd42893e123eb03ec09a")
 
     def test_observer(self):
-        def line(host, port, result="0"):
-            return (f'connect(3, {{sa_family=AF_INET, sin_port=htons({port}), '
+        def line(protocol, operation, host, port, result="0"):
+            return (f'{operation}(3<{protocol}:[123]>, {{sa_family=AF_INET, sin_port=htons({port}), '
                     f'sin_addr=inet_addr("{host}")}}, 16) = {result}\n')
 
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "trace"
             for case, allowed in DESTINATIONS.items():
                 status = "-1 ENETUNREACH" if case == "negative" else "0"
-                trace = "".join(line(host, port, status) for host, port in allowed)
+                trace = "".join(line(*entry, status) for entry in allowed)
                 path.write_text(trace)
                 observe(path, allowed)
-                for bad in ("", trace + line("127.0.0.1", 53), trace + "unknown\n"):
+                for bad in ("", trace + line("UDP", "sendto", "127.0.0.1", 53),
+                            trace + "unknown\n", trace.replace("TCP", "UDP"),
+                            trace + 'sendto(3<TCP:[127.0.0.1:1234->127.0.0.1:53]>, "", 0, 0, NULL, 0) = 0\n'):
                     path.write_text(bad)
                     with self.assertRaises(ValueError):
                         observe(path, allowed)
                 if case == "negative":
-                    path.write_text(trace.replace(status, "0"))
-                    with self.assertRaises(ValueError):
-                        observe(path, allowed)
+                    for bad in (trace.replace(status, "0"), trace.replace("sendto", "connect"),
+                                trace.replace("UDP", "TCP").replace("sendto", "connect")):
+                        path.write_text(bad)
+                        with self.assertRaises(ValueError):
+                            observe(path, allowed)
 
     def test_negative_controls(self):
         for raw in (b"i01e", b"i-0e", b"i0ex", b"d1:ai1e1:ai2ee", b"2:x"):

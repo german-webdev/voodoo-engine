@@ -16,10 +16,12 @@ from bt_verify import P, decode, expected, inventory, require
 from bt_wire import HOST, Micro, bencode, compact, local, seed
 
 DESTINATIONS = {
-    "negative": {("192.0.2.1", p) for p in (19100, 19200)},
-    "private-tcp": {(HOST, 19080), (HOST, 19200)},
-    "private-utp": {(HOST, 19081), (HOST, 19201)},
-    "public-dht": {(HOST, p) for p in (19100, 19101, 19102, 19202)},
+    "negative": {("TCP", "connect", "192.0.2.1", 19200),
+                 ("UDP", "sendto", "192.0.2.1", 19100)},
+    "private-tcp": {("TCP", "connect", HOST, p) for p in (19080, 19200)},
+    "private-utp": {("TCP", "connect", HOST, 19081), ("UDP", "connect", HOST, 19201)},
+    "public-dht": {("UDP", "sendto", HOST, p) for p in (19100, 19101, 19102)}
+                  | {("TCP", "connect", HOST, 19202)},
 }
 
 
@@ -73,18 +75,30 @@ def serve(sock, topic, pieces, torrent, udp):
 
 def observe(trace, allowed):
     seen = set()
+    connected = set()
     for line in trace.read_text().splitlines():
-        if "sa_family=AF_NETLINK, nl_pid=0," in line:
+        if "<NETLINK:[ROUTE:" in line and "sa_family=AF_NETLINK, nl_pid=0," in line:
             continue  # socket.if_nameindex queries the local kernel.
-        # Connected UDP sendto calls have NULL as the destination.
-        if "NULL, 0)" in line and "sendto(" in line:
+        call = re.match(r'\s*(\d+)?\s*(connect|sendto)\((\d+)<(TCP|UDP):\[([^\]>-]+)', line)
+        require(call is not None, "missing socket type or unexpected operation")
+        pid, operation, fd, protocol, source = call.groups()
+        # strace may show only the local endpoint for connected UDP sends.
+        descriptor = pid, fd, protocol, source
+        if "NULL, 0)" in line and operation == "sendto":
+            peer = re.search(r'->([0-9.]+):(\d+)\]', line)
+            if peer:
+                require((protocol, "connect", peer[1], int(peer[2])) in seen, "unexpected peer")
+            else:
+                require(protocol == "UDP" and descriptor in connected, "unobserved UDP socket")
             continue
         dest = re.search(r'sin_port=htons\((\d+)\), sin_addr=inet_addr\("([^"]+)"\)', line)
         require(dest is not None, "unclassified socket operation")
-        addr = dest[2], int(dest[1])
+        addr = protocol, operation, dest[2], int(dest[1])
         require(addr in allowed, "unexpected destination")
-        if addr[0] != HOST:
+        if addr[2] != HOST:
             require("= -1 ENETUNREACH" in line, "egress not blocked")
+        elif operation == "connect":
+            connected.add(descriptor)
         seen.add(addr)
     require(seen == allowed, "missing trace evidence")
 
@@ -131,7 +145,7 @@ def run(root, scenario):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(*job) for job in jobs]
-            subprocess.run(["strace", "-f", "-qq", "-s", "0", "-o", str(trace),
+            subprocess.run(["strace", "-f", "-yy", "-qq", "-s", "0", "-o", str(trace),
                             "-e", "trace=connect,sendto,sendmsg,sendmmsg",
                             sys.executable, "-B", str(Path(__file__).with_name("bt_client.py")),
                             scenario, str(root), str(output)], cwd=profile, timeout=20, check=True)
