@@ -57,8 +57,11 @@ struct Options {
     /// Maximum automatic retries on transient failures (0 to 4)
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=4))]
     retries: Option<u8>,
-    /// Upper bound per transfer (this version uses one stream)
-    #[arg(short='x',long,value_parser=clap::value_parser!(u32).range(1..))]
+    /// Allow a slow tail to be divided after a faster peer finishes
+    #[arg(long)]
+    adaptive: bool,
+    /// Upper bound per transfer (1 to 16, default 1)
+    #[arg(short='x',long,value_parser=clap::value_parser!(u32).range(1..=16))]
     connections: Option<u32>,
     /// Upper bound on concurrent jobs (sequential in this version)
     #[arg(short='j',long,value_parser=clap::value_parser!(u32).range(1..))]
@@ -219,6 +222,8 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
         Policy {
             action,
             retries: opts.retries.unwrap_or(4),
+            connections: opts.connections.unwrap_or(1) as u8,
+            adaptive: opts.adaptive,
             on_write: if opts.trace_writes {
                 Some(|e| {
                     let _ = emit(&json!({"event":"written","write":e}));
@@ -412,7 +417,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 || opts.connections.is_some()
                 || opts.jobs.is_some()
                 || opts.retries.is_some()
-                || opts.trace_writes =>
+                || opts.trace_writes
+                || opts.adaptive =>
         {
             return Err(INVALID);
         }

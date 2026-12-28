@@ -1,5 +1,6 @@
 //! Blocking HTTP adapter for one idle engine owner. No source URL is persisted.
 mod names;
+mod parallel;
 mod progress;
 mod retry;
 use crate::store::Store;
@@ -19,6 +20,10 @@ pub enum Action {
 pub struct Policy {
     pub action: Action,
     pub retries: u8,
+    /// Maximum concurrent requests to a single origin. Defaults to one.
+    pub connections: u8,
+    /// Opt in to slow tail reassignment when unconstrained locally.
+    pub adaptive: bool,
     /// Optional per-call trace of completed writes, before sync. No filenames or URLs.
     pub on_write: Option<fn(WriteEvent)>,
 }
@@ -27,6 +32,8 @@ impl Default for Policy {
         Self {
             action: Action::Resume,
             retries: 4,
+            connections: 1,
+            adaptive: false,
             on_write: None,
         }
     }
@@ -35,6 +42,7 @@ impl Default for Policy {
 pub struct WriteEvent {
     pub id: u64,
     pub write_id: u64,
+    pub elapsed_us: u64,
     pub start: u64,
     pub end: u64,
 }
@@ -154,7 +162,10 @@ impl Engine {
         if request.source.is_empty() {
             return Err(Failure::NeedsSource);
         }
-        if policy.retries > 4 || (request.resume.is_none() && policy.action != Action::Resume) {
+        if !(1..=16).contains(&policy.connections)
+            || policy.retries > 4
+            || (request.resume.is_none() && policy.action != Action::Resume)
+        {
             return Err(Error::InvalidInput.into());
         }
         Client::validate(request.source).map_err(Failure::Transport)?;
@@ -287,7 +298,7 @@ impl Engine {
                 stop: &stop,
                 rate,
                 start: Instant::now(),
-                received: 0,
+                due: Instant::now(),
                 policy,
                 writes: 0,
             };
@@ -396,7 +407,7 @@ struct Session<'a> {
     stop: &'a dyn Fn() -> bool,
     rate: Option<u64>,
     start: Instant,
-    received: u64,
+    due: Instant,
     policy: Policy,
     writes: u64,
 }
@@ -407,8 +418,9 @@ impl Session<'_> {
         r: &mut Record,
         file: &mut File,
         block: &[u8],
+        aborted: impl Fn() -> bool,
     ) -> Outcome<()> {
-        self.throttle(block.len())?;
+        self.throttle(block.len(), aborted)?;
         let start = writer.cursor;
         writer.push(self.store, r, file, block)?;
         self.writes += 1;
@@ -416,6 +428,7 @@ impl Session<'_> {
             observer(WriteEvent {
                 id: r.view.id,
                 write_id: self.writes,
+                elapsed_us: self.start.elapsed().as_micros() as u64,
                 start,
                 end: writer.cursor,
             });
@@ -423,15 +436,18 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn throttle(&mut self, n: usize) -> Outcome<()> {
-        self.received += n as u64;
+    fn throttle(&mut self, n: usize, aborted: impl Fn() -> bool) -> Outcome<()> {
         if let Some(rate) = self.rate {
-            let wait = Duration::from_secs_f64(self.received as f64 / rate as f64);
-            while self.start.elapsed() < wait && !(self.stop)() {
+            // Share one virtual clock across workers. An idle origin or disk
+            // may bank at most one second, regardless of how long it slept.
+            let now = Instant::now();
+            let oldest = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+            self.due = self.due.max(oldest) + Duration::from_secs_f64(n as f64 / rate as f64);
+            while Instant::now() < self.due && !(self.stop)() && !aborted() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        if (self.stop)() {
+        if (self.stop)() || aborted() {
             return Err(Failure::Interrupted);
         }
         Ok(())
@@ -453,6 +469,13 @@ impl Session<'_> {
         for _ in 0..16 {
             if (self.stop)() {
                 return Err(Failure::Interrupted);
+            }
+            if self.policy.connections > 1
+                && r.view.bytes > 0
+                && r.progress.ranged
+                && r.progress.validator.is_some()
+            {
+                return self.parallel(client, r, file, &mut budget);
             }
             let mut start = 0;
             let span = if r.view.bytes > 0 {
@@ -488,6 +511,7 @@ impl Session<'_> {
                 // Only clear uncommitted crash residue after accepting fresh headers.
                 file.set_len(0)?;
                 r.progress.total = segment.total;
+                r.progress.ranged = segment.partial();
                 r.progress.validator = segment.validator.clone();
                 if r.progress.name.is_none() {
                     r.progress.name = Some(names::choose(
@@ -501,12 +525,37 @@ impl Session<'_> {
             let end = segment.end;
             let mut writer = Writer::new(start);
             let mut local = None;
+            // The first GET is the probe as well as a real transfer. Shrink
+            // its writable prefix before allocating any additional leases.
+            let prefix = 1024 * 1024;
+            let expand = self.policy.connections > 1
+                && r.progress.ranged
+                && r.progress.validator.is_some()
+                && start == 0
+                && segment.total.is_some_and(|n| n >= 3 * prefix)
+                && end.is_some_and(|n| n > prefix);
+            let mut narrowed = false;
             let result = segment.copy(self.stop, |block| {
-                self.write(&mut writer, r, file, block).map_err(|e| {
-                    local = Some(e);
-                    TransportError::Sink
-                })
+                let block = if expand {
+                    &block[..block.len().min((prefix - writer.cursor) as usize)]
+                } else {
+                    block
+                };
+                self.write(&mut writer, r, file, block, || false)
+                    .map_err(|e| {
+                        local = Some(e);
+                        TransportError::Sink
+                    })?;
+                if expand && writer.cursor == prefix {
+                    narrowed = true;
+                    return Err(TransportError::Canceled);
+                }
+                Ok(())
             });
+            if narrowed {
+                writer.commit(self.store, r, file, false)?;
+                return self.parallel(client, r, file, &mut budget);
+            }
             if result.is_ok() {
                 r.progress.total.get_or_insert(writer.cursor);
             }

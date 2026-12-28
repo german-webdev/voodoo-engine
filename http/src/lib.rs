@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 use url::{Position, Url};
 use zeroize::Zeroizing;
@@ -65,6 +65,7 @@ pub struct Client {
     policy: Policy,
     network: Box<dyn Network>,
     cancel: fn() -> bool,
+    group: Option<Arc<AtomicBool>>,
     roots: RootCertStore,
 }
 
@@ -103,6 +104,9 @@ impl Response<'_> {
 }
 
 fn transport_error(err: std::io::Error, fallback: Error) -> Error {
+    if err.get_ref().is_some_and(|e| e.is::<direct::Canceled>()) {
+        return Error::Canceled;
+    }
     match err.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Error::Timeout,
         _ => fallback,
@@ -155,11 +159,33 @@ impl Client {
     pub fn validate(source: &str) -> Result<()> {
         parse(source, None).map(drop)
     }
+    pub fn origin(input: &str) -> Result<String> {
+        Ok(parse(input, None)?.origin().ascii_serialization())
+    }
+
+    /// Construct single-use workers with the caller's exact address policy, trust
+    /// roots and cancellation signal. No socket or TLS state crosses threads.
+    pub fn worker_factory(
+        &self,
+        group: Arc<AtomicBool>,
+    ) -> impl Fn() -> Client + Send + Sync + use<> {
+        let policy = self.policy;
+        let cancel = self.cancel;
+        let roots = self.roots.clone();
+        move || Client {
+            policy,
+            cancel,
+            group: Some(group.clone()),
+            network: Box::new(Direct),
+            roots: roots.clone(),
+        }
+    }
     pub fn public() -> Self {
         Self {
             policy: Policy::Public,
             network: Box::new(Direct),
             cancel: || false,
+            group: None,
             roots: RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
     }
@@ -232,17 +258,18 @@ impl Client {
             if stop() || (self.cancel)() {
                 return Err(Error::Canceled);
             }
-            let deadline = Deadline::new(self.cancel);
+            let deadline = Deadline::new(self.cancel, self.group.clone());
             let tcp = self.network.connect(dest, deadline.clone())?;
             if stop() || (self.cancel)() {
                 return Err(Error::Canceled);
             }
             let mut io: Stream = if url.scheme() == "https" {
-                let tls = ClientConfig::builder_with_provider(provider())
+                let mut tls = ClientConfig::builder_with_provider(provider())
                     .with_safe_default_protocol_versions()
                     .map_err(|_| Error::Tls)?
                     .with_root_certificates(self.roots.clone())
                     .with_no_client_auth();
+                tls.alpn_protocols = vec![b"http/1.1".to_vec()];
                 let mut stream = StreamOwned::new(
                     ClientConnection::new(Arc::new(tls), tls_name).map_err(|_| Error::Tls)?,
                     tcp,

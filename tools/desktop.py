@@ -34,3 +34,5 @@ run(sys.executable, "lab/cycle.py", exe, "--crash", "--kinds", "file", "tree")
 
 cli = "target/debug/voodoo" + (".exe" if sys.platform == "win32" else "")
 run(sys.executable, "-B", "lab/resume.py", cli)
+
+run(sys.executable, "-B", "lab/ranges.py", cli)
