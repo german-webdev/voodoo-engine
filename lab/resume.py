@@ -50,13 +50,14 @@ class Fixture(BaseHTTPRequestHandler):
         if mode == "date":
             tag = None
         start = int(raw[6:].split("-")[0]) if raw else 0
+        stop = 8 * M if mode == "short" and start == 0 else total
         if mode in ["ignored", "ignored-new"]:
             self.send_response(200)
             start = 0
         else:
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total + (mode == 'size')}")
-        self.send_header("Content-Length", str(total - start))
+            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{total + (mode == 'size')}")
+        self.send_header("Content-Length", str(stop - start))
         if tag:
             self.send_header("ETag", tag)
         if mode == "vary":
@@ -67,7 +68,10 @@ class Fixture(BaseHTTPRequestHandler):
             if mode in ["changed", "ignored-new"]:
                 self.wfile.write(bytes([state.data[start] ^ 1]))
                 start += 1
-            self.wfile.write(memoryview(state.data)[start:state.cut])
+            if mode == "truncate":
+                return
+            if mode != "short" or start == 0:
+                self.wfile.write(memoryview(state.data)[start:state.cut or stop])
             if state.hold:
                 state.hold.wait(30)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -120,6 +124,14 @@ def cases(s, other, root):
             assert len(s.log) == before
         # A truncated body installed a bounded local origin delay.
         time.sleep(1.05)
+        if mode == "ok":
+            for status in (401, 403, 404, 410):
+                s.mode = (status, "", "")
+                assert run(s, case, "retry", code=3)[0]["reason"] == "SourceUnavailable"
+                assert part.read_bytes() == saved
+            assert len(s.log) == before + 4
+            before = len(s.log)
+            s.mode = mode
         res = run(s, case, "retry", code=0 if mode == "ok" else 3)
         if mode == "disk":
             assert res[-1]["reason"] == "HashMismatch"
@@ -137,11 +149,41 @@ def cases(s, other, root):
             run(s, case, "restart", extra=["-o", "fresh"])
             assert part.read_bytes() == saved
             assert (case / "fresh").read_bytes() == bytes([s.data[0] ^ 1]) + s.data[1:]
+    # A shorter valid 206 has several internal checkpoints. The next
+    # response fails before its first byte, then a new process fills the gap.
+    case = root / "short"
+    case.mkdir()
+    s.data = b"".join(blocks(12 * M))
+    s.mode = "short"
+    run(s, case, code=3, extra=["--retries", "0"])
+    time.sleep(1.05)
+    s.mode = "ok"
+    run(s, case, "retry")
+    assert s.log[-1][:2] == ("bytes=8388608-12582911", TAG)
+    assert (case / "data").read_bytes() == s.data
+    # A complete, synced file blocked only by a name is finished locally.
+    s.data = s.data[:4097]
+    s.mode = "ok"
+    conflict = root / "conflict"
+    conflict.mkdir()
+    (conflict / "data").write_bytes(b"keep")
+    run(s, conflict, code=3, extra=["--conflict", "ask"])
+    before = len(s.log)
+    s.mode = (416, "Content-Range", "bytes */4097")
+    run(s, conflict, "resume")
+    assert len(s.log) == before and (conflict / "data (1)").read_bytes() == s.data
+    assert (conflict / "data").read_bytes() == b"keep"
     print("API-08 HTTP-03 HTTP-04 passed", flush=True)
     s.mode = (404, "", "")
     before = len(s.log)
     run(s, root, code=3)
     assert len(s.log) == before + 1
+    s.mode = "truncate"
+    before = len(s.log)
+    run(s, root, code=3, extra=["--retries", "2"])
+    assert len(s.log) == before + 3
+    assert s.log[-2][2] - s.log[-3][2] >= .49 and s.log[-1][2] - s.log[-2][2] >= .99
+    time.sleep(4.05)
     for status, delay in [(429, 3), (503, 5), (429, 3600)]:
         s.mode = (status, "Retry-After", str(delay) if status == 429 else formatdate(time.time()+delay, usegmt=True))
         result = run(s, root, code=3)
@@ -164,25 +206,34 @@ def crashes(s, work):
     digest = hashlib.sha256(s.data).hexdigest()
     s.log.clear()
     s.mode = "ok"
-    # Gate each response at a fixed boundary. The observer records the OS-visible
-    # completed prefix outside the process. There are no concurrent writes.
+    # Keep an external journal of successful writes, independently of checkpoints.
+    journal = []
     written = []
     for i in range(31):
         s.cut = (5 + i * 8) * M
         s.hold = threading.Event()
         args, stdin = command(s, "resume" if i else None)
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        p = subprocess.Popen(args, cwd=work, creationflags=flags, stdin=subprocess.PIPE,
+        p = subprocess.Popen([*args, "--trace-writes"], cwd=work, creationflags=flags, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p.stdin.write(stdin)
         p.stdin.close()
         try:
-            until = time.monotonic() + 28
-            while not any(f.stat().st_size == s.cut for f in work.glob(".ve-*.part")):
-                if p.poll() is not None or time.monotonic() > until:
-                    raise RuntimeError((i, "missing boundary", p.poll(), s.log[-1:]))
-                time.sleep(.01)
-            written.append(s.cut)
+            end = None
+            write_id = 0
+            while end != s.cut:
+                line = p.stdout.readline()
+                assert line, (i, end, p.poll(), s.log[-1:])
+                write = json.loads(line)["write"]
+                write_id += 1
+                if end is None:
+                    end = int(s.log[-1][0][6:].split("-")[0])
+                assert write["id"] == 1 and write["write_id"] == write_id
+                assert write["start"] == end < write["end"] <= s.cut
+                end = write["end"]
+                journal.append((i, write_id, write["start"], end))
+            assert any(f.stat().st_size == end for f in work.glob(".ve-*.part"))
+            written.append(end)
             if i:
                 p.kill()
                 assert p.wait(timeout=10) != 0
@@ -198,18 +249,22 @@ def crashes(s, work):
     run(s, work, "resume")
     assert len(s.log) == 32
     overhead = []
+    covered_to = union = 0
     for end, (raw, tag, _) in zip(written, s.log[1:]):
         lo = int(raw[6:].split("-")[0])
         assert tag == TAG and raw.endswith(f"-{len(s.data)-1}") and 0 <= end - lo <= 16 * M
         overhead.append(end - lo)
+        union += max(0, end - max(covered_to, lo))
+        covered_to = end
+    assert union <= 16 * M, union
     assert overhead[0] == 0
     with (work / "data").open("rb") as f:
         sha = hashlib.sha256()
         for block in iter(lambda: f.read(M), b""):
             sha.update(block)
         assert sha.hexdigest() == digest
-    print("PERF-04", sys.platform, "30 kills, graceful overlap", overhead[0],
-          "max crash overlap", max(overhead), "total extra body", sum(overhead), digest, flush=True)
+    print("PERF-04", sys.platform, len(journal), "writes", "30 kills, graceful overlap", overhead[0],
+          "max crash overlap", max(overhead), "union", union, "total extra body", sum(overhead), digest, flush=True)
 
 
 if __name__ == "__main__":

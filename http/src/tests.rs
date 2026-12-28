@@ -444,7 +444,7 @@ fn http02_bounded_short_ranges_and_http08_changed_key() {
     );
     assert_eq!(r, Err(Error::Changed));
     assert_eq!(b, b"a");
-    assert!(!t.borrow().requests[2].contains("Range:"));
+    assert_eq!(t.borrow().requests.len(), 2);
 }
 
 #[test]

@@ -19,14 +19,24 @@ pub enum Action {
 pub struct Policy {
     pub action: Action,
     pub retries: u8,
+    /// Optional per-call trace of completed writes, before sync. No filenames or URLs.
+    pub on_write: Option<fn(WriteEvent)>,
 }
 impl Default for Policy {
     fn default() -> Self {
         Self {
             action: Action::Resume,
             retries: 4,
+            on_write: None,
         }
     }
+}
+#[derive(Clone, Copy, Serialize)]
+pub struct WriteEvent {
+    pub id: u64,
+    pub write_id: u64,
+    pub start: u64,
+    pub end: u64,
 }
 type Outcome<T> = std::result::Result<T, Failure>;
 
@@ -277,6 +287,8 @@ impl Engine {
                 rate,
                 start: Instant::now(),
                 received: 0,
+                policy,
+                writes: 0,
             };
             if let Err(e) = session.receive(client, &mut record, &mut file, policy.retries) {
                 if matches!(
@@ -286,6 +298,7 @@ impl Engine {
                             | TransportError::RangeIgnored
                             | TransportError::Unsatisfied(_)
                             | TransportError::Protocol
+                            | TransportError::Limit
                     ) | Failure::RestartRequired
                 ) {
                     record.view.phase = Phase::Blocked;
@@ -383,8 +396,32 @@ struct Session<'a> {
     rate: Option<u64>,
     start: Instant,
     received: u64,
+    policy: Policy,
+    writes: u64,
 }
 impl Session<'_> {
+    fn write(
+        &mut self,
+        writer: &mut Writer,
+        r: &mut Record,
+        file: &mut File,
+        block: &[u8],
+    ) -> Outcome<()> {
+        self.throttle(block.len())?;
+        let start = writer.cursor;
+        writer.push(self.store, r, file, block)?;
+        self.writes += 1;
+        if let Some(observer) = self.policy.on_write {
+            observer(WriteEvent {
+                id: r.view.id,
+                write_id: self.writes,
+                start,
+                end: writer.cursor,
+            });
+        }
+        Ok(())
+    }
+
     fn throttle(&mut self, n: usize) -> Outcome<()> {
         self.received += n as u64;
         if let Some(rate) = self.rate {
@@ -464,20 +501,13 @@ impl Session<'_> {
             let mut writer = Writer::new(start);
             let mut local = None;
             let result = segment.copy(self.stop, |block| {
-                self.throttle(block.len())
-                    .and_then(|_| {
-                        writer
-                            .push(self.store, r, file, block)
-                            .map_err(Failure::from)
-                    })
-                    .map_err(|e| {
-                        local = Some(e);
-                        TransportError::Sink
-                    })
+                self.write(&mut writer, r, file, block).map_err(|e| {
+                    local = Some(e);
+                    TransportError::Sink
+                })
             });
             if result.is_ok() {
-                let total = *r.progress.total.get_or_insert(writer.cursor);
-                r.progress.sealed = r.view.bytes + (writer.cursor - start) == total;
+                r.progress.total.get_or_insert(writer.cursor);
             }
             if result.is_ok()
                 || (end != Some(writer.cursor)
@@ -486,7 +516,11 @@ impl Session<'_> {
                         Err(TransportError::Protocol | TransportError::Limit)
                     ))
             {
-                writer.commit(self.store, r, file)?;
+                writer.commit(self.store, r, file, result.is_ok())?;
+            }
+            // A concurrent pause must not hide a protocol violation.
+            if let Err(e @ (TransportError::Protocol | TransportError::Limit)) = result {
+                return Err(Failure::Transport(e));
             }
             if (self.stop)() {
                 return Err(Failure::Interrupted);
@@ -499,10 +533,7 @@ impl Session<'_> {
                 continue;
             }
 
-            if r.progress.first_hole().is_none() {
-                file.sync_all()?;
-                r.progress.sealed = true;
-                self.store.http_save(r)?;
+            if r.progress.sealed {
                 return Ok(());
             }
         }
@@ -635,6 +666,7 @@ fn api08_held_redownload_allocates_distinct_paused_work_without_network() {
     assert_eq!(repeat("").unwrap_err(), Failure::NeedsSource);
     let status = repeat("https://a.test/done").unwrap();
     assert_eq!((status.id, status.phase), (2, Phase::Paused));
+    assert_eq!(engine.http_list().unwrap()[1].phase, Phase::Paused);
     engine
         .submit(Envelope::new(Command::ResumeAll).unwrap())
         .unwrap();

@@ -69,6 +69,9 @@ struct Options {
     /// Restrict requests to 127.0.0.1 on this exact test port
     #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
     loopback: Option<u16>,
+    /// Include completed write offsets before synchronization in the JSON stream
+    #[arg(long, requires = "json")]
+    trace_writes: bool,
     /// Emit newline-delimited JSON
     #[arg(long)]
     json: bool,
@@ -123,6 +126,7 @@ fn failure(e: Failure) -> Fail {
             TransportError::Cooling(_) => (3, "OriginCooling"),
             TransportError::RangeIgnored => (3, "RangeIgnored"),
             TransportError::Unsatisfied(_) => (3, "RangeUnsatisfied"),
+            TransportError::Unavailable(_) => (3, "SourceUnavailable"),
             TransportError::Changed => (3, "RepresentationChanged"),
             TransportError::Protocol => (3, "Protocol"),
             _ => (3, "Transport"),
@@ -214,6 +218,13 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
         Policy {
             action,
             retries: opts.retries.unwrap_or(4),
+            on_write: if opts.trace_writes {
+                Some(|e| {
+                    let _ = emit(&json!({"event":"written","write":e}));
+                })
+            } else {
+                None
+            },
         },
         stopped,
     );
@@ -236,6 +247,18 @@ fn execute(engine: &mut Engine, opts: &Options, source: &str) -> Result<()> {
         }
     }
     let status = result.map_err(failure)?;
+    if status.phase == voodoo_engine::Phase::Paused {
+        return if opts.json {
+            emit(&json!({"event":"paused","task":status}))
+        } else {
+            writeln!(
+                io::stdout().lock(),
+                "Task {} paused by the profile.",
+                status.id
+            )
+            .map_err(|_| (3, "OutputFailed"))
+        };
+    }
     if opts.json {
         emit(&json!({"event":"completed","task":status}))
     } else {
@@ -387,7 +410,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 || opts.conflict.is_some()
                 || opts.connections.is_some()
                 || opts.jobs.is_some()
-                || opts.retries.is_some() =>
+                || opts.retries.is_some()
+                || opts.trace_writes =>
         {
             return Err(INVALID);
         }

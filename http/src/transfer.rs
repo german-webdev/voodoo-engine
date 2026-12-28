@@ -217,6 +217,7 @@ impl Client {
                             .and_then(|v| after(v, now_ms())),
                     ));
                 }
+                401 | 403 | 404 | 410 => return Err(Error::Unavailable(r.status)),
                 412 => return Err(Error::Changed),
                 416 => {
                     let n = field(&r, "content-range")?

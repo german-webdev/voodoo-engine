@@ -2,7 +2,9 @@ use super::*;
 use crate::store::Store;
 use std::io::SeekFrom;
 
-const STEP: u64 = 4 * 1024 * 1024;
+// The last pending read is at most 64 KiB. Bound the outstanding
+// sequential prefix to 512 KiB, even with arbitrarily short socket reads.
+const STEP: u64 = 448 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Extent {
@@ -99,7 +101,7 @@ impl Writer {
         block: &[u8],
     ) -> Result<()> {
         if self.cursor - self.begin >= STEP {
-            self.commit(store, r, file)?;
+            self.commit(store, r, file, false)?;
         }
         let next = self
             .cursor
@@ -114,18 +116,30 @@ impl Writer {
         self.cursor = next;
         Ok(())
     }
-    pub fn commit(&mut self, store: &Store, r: &mut Record, file: &File) -> Result<()> {
-        if self.cursor == self.begin {
+    pub fn commit(
+        &mut self,
+        store: &Store,
+        r: &mut Record,
+        file: &File,
+        framed: bool,
+    ) -> Result<()> {
+        if self.cursor == self.begin && !framed {
             return Ok(());
         }
         file.sync_all()?;
-        r.progress.insert(Extent {
-            lo: self.begin,
-            hi: self.cursor,
-            sha: std::mem::take(&mut self.hash).finalize().into(),
-        })?;
-        r.view.bytes += self.cursor - self.begin;
-        self.begin = self.cursor;
+        if self.cursor != self.begin {
+            r.progress.insert(Extent {
+                lo: self.begin,
+                hi: self.cursor,
+                sha: std::mem::take(&mut self.hash).finalize().into(),
+            })?;
+            r.view.bytes += self.cursor - self.begin;
+            self.begin = self.cursor;
+        }
+        // Persist completion and the final durable interval together. A long
+        // response can already have contributed several earlier checkpoints.
+        r.progress.sealed =
+            framed && r.progress.total.is_some() && r.progress.first_hole().is_none();
         store.http_save(r)
     }
 }

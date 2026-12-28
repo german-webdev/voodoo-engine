@@ -33,6 +33,7 @@ pub enum Error {
     RedirectLimit,
     Credentials,
     Changed,
+    Unavailable(u16),
     RangeIgnored,
     Unsatisfied(Option<u64>),
     Temporary(Option<u64>),
@@ -285,6 +286,11 @@ impl Client {
             deadline.headers_complete();
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
+            }
+            // A bounded continuation is tied to this exact URI. Do not send
+            // another GET (or lose its cooldown) on an unrelated origin.
+            if end.is_some() {
+                return Err(Error::Changed);
             }
             let location = response.header("Location")?.ok_or(Error::Protocol)?;
             url = parse(

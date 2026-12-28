@@ -705,7 +705,8 @@ impl Engine {
         self.state.limits.bytes_per_second
     }
     pub(crate) fn http_store(&self) -> Result<&Store> {
-        self.http_admission(false).map(|p| p.0)
+        self.ready()?;
+        self.store.as_ref().ok_or(Error::InvalidTransition)
     }
     pub(crate) fn http_admission(&self, queue_while_held: bool) -> Result<(&Store, bool)> {
         self.ready()?;
