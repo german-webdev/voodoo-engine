@@ -42,12 +42,14 @@ with tempfile.TemporaryDirectory() as tmp:
         uninstall = [*install, "-Uninstall"]
         binary = Path(os.environ["LOCALAPPDATA"]) / "VoodooEngine/voodoo.exe"
         lookup = [powershell, "-NoProfile", "-Command", "(Get-Command voodoo -ErrorAction Stop).Source"]
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-            def path():
+        def path():
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as registry:
                 try:
-                    return winreg.QueryValueEx(key, "Path")[0]
+                    return winreg.QueryValueEx(registry, "Path")[0]
                 except FileNotFoundError:
                     return None
+
+        def update_check():
             before = path()
             source = root / "voodoo.exe"
             conflict = {**os.environ, "PATH": str(root) + ";" + os.environ["PATH"]}
@@ -69,6 +71,9 @@ with tempfile.TemporaryDirectory() as tmp:
             run(*install)
             check(path() == installed and source.read_bytes() == binary.read_bytes())
             check("previous" not in json.loads(receipt.read_text(encoding="utf-8-sig")))
+            return before
+
+        before = update_check()
     else:
         install = ["sudo", "dpkg", "--install", artifact]
         uninstall = ["sudo", "dpkg", "--purge", "voodoo-engine"]
@@ -79,9 +84,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def fresh():
         if windows:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-                user = ";".join(p for p in (path() or "").split(";") if p.lower() == str(binary.parent).lower())
-                return {**os.environ, "PATH": os.environ["SystemRoot"] + "\\System32;" + user}
+            user = ";".join(p for p in (path() or "").split(";") if p.lower() == str(binary.parent).lower())
+            return {**os.environ, "PATH": os.environ["SystemRoot"] + "\\System32;" + user}
         return {**os.environ, "PATH": "/usr/bin:/bin"}
 
     env = fresh()
@@ -106,8 +110,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check(len(content) == 24 * 1024 * 1024)
     run(*uninstall)
     if windows:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-            check(path() == before)
+        check(path() == before)
     check(result.read_bytes() == content and profile.read_bytes() == previous)
     check(not binary.exists() and shutil.which("voodoo", path=fresh()["PATH"]) is None)
     print("API-07 install, fresh terminal, update and uninstall passed")
