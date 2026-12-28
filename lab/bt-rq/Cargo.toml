@@ -1,0 +1,14 @@
+[package]
+name = "ve-bt-screen"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[profile.dev]
+debug = 0

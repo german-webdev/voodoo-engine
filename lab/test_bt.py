@@ -6,6 +6,7 @@ import unittest
 
 from bt_generate import build
 from bt_isolated import DESTINATIONS, observe
+from bt_screen import observe as observe_candidate
 from bt_verify import decode, expected, inventory, magnets, verify
 from verify import bencode
 
@@ -45,6 +46,26 @@ class Corpus(unittest.TestCase):
                         path.write_text(bad)
                         with self.assertRaises(ValueError):
                             observe(path, allowed)
+
+    def test_candidate_observer(self):
+        connect = ('connect(5<TCP:[44]>, {sa_family=AF_INET, sin_port=htons(19200), '
+                   'sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS')
+        write = 'writev(5<TCP:[127.0.0.1:32100->127.0.0.1:19200]>, [], 1) = 1'
+        exit_ok = "+++ exited with 0 +++"
+        observe_candidate([exit_ok], False)
+        observe_candidate([connect, write, exit_ok], True)
+        for bad in (connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
+                    write.replace("19200", "53"), write.replace("TCP", "UDP"),
+                    'sendmsg(5<UDP:[44]>, {msg_name=NULL}, 0) = 1',
+                    'sendto(5<UNIX:[44]>, "", 0, 0, NULL, 0) = 0',
+                    'socket(AF_PACKET, SOCK_RAW, 0) = 5', 'listen(5, 1) = 0',
+                    'sendmmsg(5, [], 0, 0) = 0', 'io_uring_setup(1, {}) = 5',
+                    'sendfile(5, 6, NULL, 1) = 1', 'splice(5, NULL, 6, NULL, 1, 0) = 1'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                observe_candidate([connect, bad, exit_ok], True)
+        for trace, peer in (([connect], True), ([exit_ok], True), ([connect, exit_ok], False)):
+            with self.assertRaises(ValueError):
+                observe_candidate(trace, peer)
 
     def test_negative_controls(self):
         for raw in (b"i01e", b"i-0e", b"i0ex", b"d1:ai1e1:ai2ee", b"2:x"):
