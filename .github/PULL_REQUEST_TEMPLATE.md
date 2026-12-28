@@ -18,7 +18,7 @@ Describe the observable change and its scope. Match the PR milestone to the link
 
 ## Review
 
-Record any independent review required after CI and the outstanding findings. Leave merging to the repository owner.
+Record any independent review required after CI and the outstanding findings. Verify owner authorization for a manual squash merge. Keep the issue open until the mainline run succeeds.
 
 ## Release note
 

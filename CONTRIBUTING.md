@@ -34,7 +34,7 @@ BREAKING CHANGE: Pass the generation returned when opening the profile.
 
 ## Review and merge
 
-Wait for the required checks, then record an independent review for the first PR and for sensitive changes. These include native or unsafe code, credentials, permissions, persistence, deletion, recovery, CI and release infrastructure. Address findings in the same topic branch and review the new head after checks pass. No automatic merging. Only the repository owner decides whether to squash and merge.
+Reviewers take issues from the board's `In review` column and check each issue against its acceptance criteria and the linked PR head. Wait for the required checks, then record an independent review for the first PR and for sensitive changes. These include native or unsafe code, credentials, permissions, persistence, deletion, recovery, CI and release infrastructure. Address findings in the same topic branch and review the new head after checks pass. The maintainer checks the evidence behind the review and confirms the current revision passed CI before a manual, owner-authorized squash merge. Keep the issue open until the resulting commit passes validation on `master`. Fix any regression through a follow-up PR, then verify the corrected mainline revision before closing the issue.
 
 ## Verification and enforcement
 
