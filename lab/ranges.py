@@ -96,8 +96,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(DATA[:M])
                 return
             if not first and s.mode == "cancel":
-                s.splitting.set()
+                # Hold all successors. Only a strict subrange of the slow
+                # lease proves the old owner actually split its suffix.
+                if 2*M < lo < hi < 9*M:
+                    s.splitting.set()
                 s.release.wait(15)
+            if first and not initial and not slow and s.mode == "cancel":
+                # Reproduce a late successful peer. No slot can be reused
+                # during the original five-second slow-response window.
+                for _ in range(6):
+                    time.sleep(1)
+                    self.wfile.write(DATA[lo:lo+M//16])
+                    lo += M//16
             if slow and s.mode in ("stall", "adapt", "cancel", "fixed-slow", "rate"):
                 if s.mode == "stall":
                     self.wfile.write(DATA[lo:lo+5*M])
@@ -105,11 +115,15 @@ class Handler(BaseHTTPRequestHandler):
                     assert self.rfile.read(1) == b""
                     s.closed.set()
                     return
-                # Sustain slow remote progress across two independent windows.
-                for _ in range(16):
+                # Keep the same 4 MiB paced prefix for all four strategies.
+                # Allow time for a peer to finish and the writer's two-second
+                # pressure guard to clear before sending the remaining burst.
+                self.wfile.write(DATA[lo:lo+5*M//4])
+                lo += 5*M//4
+                for _ in range(44):
                     time.sleep(.32)
-                    self.wfile.write(DATA[lo:lo+M//4])
-                    lo += M//4
+                    self.wfile.write(DATA[lo:lo+M//16])
+                    lo += M//16
             self.wfile.write(memoryview(DATA)[lo:hi])
             if not slow:
                 s.fast.set()
@@ -165,7 +179,7 @@ def execute(slots, mode, root):
             with (root / "trace").open("wb") as stream:
                 p = subprocess.Popen(args, cwd=root, stdout=stream, creationflags=flags)
                 try:
-                    assert s.splitting.wait(25), s.windows
+                    assert s.splitting.wait(25), (p.poll(), s.errors, s.windows)
                     p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
                     assert p.wait(timeout=12) == 130
                 finally:
@@ -214,7 +228,8 @@ def execute(slots, mode, root):
                 assert s.closed.is_set() and tail[0][0] == 6*M and tail[-1][1] == 9*M
                 assert all(a[1] == b[0] for a,b in zip(tail, tail[1:]))
             if mode == "adapt":
-                assert len(s.windows) > slots and min(lo for lo,hi in s.windows[slots:]) > 2*M, s.windows
+                assert any(2*M < lo < hi < 9*M for lo, hi in s.windows[slots:]), s.windows
+                assert all(2*M < lo < hi <= 9*M for lo, hi in s.windows[slots:]), s.windows
             if mode in ("fixed-slow", "rate"):
                 assert len(s.windows) == slots
         assert s.high == slots and not s.errors, (mode,s.high,s.windows,s.errors)
