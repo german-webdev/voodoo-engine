@@ -1,0 +1,131 @@
+name: Engine validation
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ve-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      verified: ${{ steps.evidence.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 tools/checks.py metadata
+      - id: evidence
+        shell: bash
+        run: echo "verified=yes" >> "$GITHUB_OUTPUT"
+
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      verified: ${{ steps.evidence.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fetch --locked
+      - run: python3 tools/checks.py
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --frozen -- -D warnings
+      - run: cargo test -p ve-lab --lib --frozen
+      - id: evidence
+        shell: bash
+        run: echo "verified=yes" >> "$GITHUB_OUTPUT"
+
+  windows-msvc:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      verified: ${{ steps.evidence.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fetch --locked
+      - run: python tools/desktop.py
+      - id: evidence
+        shell: bash
+        run: echo "verified=yes" >> "$GITHUB_OUTPUT"
+
+  ubuntu-24:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      verified: ${{ steps.evidence.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fetch --locked
+      - run: python3 tools/desktop.py
+      - id: evidence
+        shell: bash
+        run: echo "verified=yes" >> "$GITHUB_OUTPUT"
+
+  ubuntu-22:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    outputs:
+      verified: ${{ steps.evidence.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fetch --locked
+      - run: cargo build --workspace --frozen
+      - run: python3 lab/cycle.py target/debug/ve-lab --kinds small
+      - id: evidence
+        shell: bash
+        run: echo "verified=yes" >> "$GITHUB_OUTPUT"
+
+  android-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      verified: ${{ steps.evidence.outputs.verified }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fetch --locked
+      - run: rustup target add aarch64-linux-android --toolchain 1.94.1
+      - run: sdkmanager "ndk;28.2.13676358"
+      - run: cargo tree --frozen -p voodoo-engine --target aarch64-linux-android
+      - run: python3 tools/android.py
+      - id: evidence
+        shell: bash
+        run: echo "verified=yes" >> "$GITHUB_OUTPUT"
+
+  ve-required:
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [metadata, quality, windows-msvc, ubuntu-24, ubuntu-22, android-arm64]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Require each applicable result and evidence marker
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: python3 tools/checks.py gate
