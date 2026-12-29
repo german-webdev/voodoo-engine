@@ -55,6 +55,14 @@ try {
         $env:VE_BT_GUEST = 'isolated'
         Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
         $report = Get-Content -LiteralPath .\admission.out
+        if (@($report -match '^Consent lab 120 seconds passed$').Count -ne 1) {
+            throw 'Incomplete consent trial'
+        }
+        foreach ($kind in 'v1', 'v2', 'hybrid') {
+            if (@($report -eq "Concurrent lab $kind passed").Count -ne 1) {
+                throw 'Incomplete overlap trial'
+            }
+        }
         if (@($report -match '^Read-only lab .* passed$').Count -ne 16) {
             throw 'Incomplete read-only trial'
         }
@@ -77,6 +85,7 @@ try {
             @($report -match ' refused$').Count -ne 17) { throw 'Incomplete trial' }
     }
     Assert-DisconnectedGuest
+    'Privacy lab passed 120 seconds of silence and 3 concurrent transfers'
     'Read-only lab passed 16 seed trials'
     'Policy lab passed 12 upload, PEX and private tracker trials'
     'Discovery lab passed 28 tracker, DHT, privacy and transport trials'

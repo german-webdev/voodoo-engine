@@ -291,11 +291,15 @@ struct Pending {
     worker: Worker,
 }
 
+/// Opaque approval target. Reopening the same URI gets a different allocation.
+pub struct MagnetSource(Rc<str>);
+
 /// Trusted launch configuration, supplied by the lab supervisor only.
 pub struct Rasterbar {
     python: PathBuf,
     script: PathBuf,
     module: PathBuf,
+    waiting: RefCell<Option<std::rc::Weak<str>>>,
     pending: RefCell<Option<Pending>>,
     epochs: HashMap<u64, (u64, Rc<Cell<bool>>)>,
 }
@@ -338,6 +342,7 @@ impl Rasterbar {
             python,
             script,
             module,
+            waiting: RefCell::new(None),
             pending: RefCell::new(None),
             epochs: HashMap::new(),
         }
@@ -347,7 +352,53 @@ impl Rasterbar {
         self.pending.borrow().as_ref().map(|p| p.digest)
     }
 
+    /// Replace the pending source, including repeated identical input. No worker
+    /// starts until an explicit, current approval arrives.
+    pub fn stage_magnet(&mut self, uri: &str) -> Result<MagnetSource> {
+        self.discard()?;
+        if !uri.starts_with("magnet:?") || uri.len() > 4096 {
+            return Err(Error::Invalid);
+        }
+        let source = Rc::<str>::from(uri);
+        *self.waiting.get_mut() = Some(Rc::downgrade(&source));
+        Ok(MagnetSource(source))
+    }
+
+    pub fn approve_magnet(
+        &mut self,
+        source: &MagnetSource,
+        limits: &Limits,
+        discovery: Discovery,
+        cancel: &AtomicBool,
+    ) -> Result<Manifest> {
+        if !self
+            .waiting
+            .get_mut()
+            .as_ref()
+            .is_some_and(|generation| generation.ptr_eq(&Rc::downgrade(&source.0)))
+        {
+            return Err(Error::Blocked);
+        }
+        if !matches!(
+            discovery,
+            Discovery::LabSeed
+                | Discovery::Tracker(_)
+                | Discovery::Public {
+                    dht: true,
+                    pex: false
+                }
+        ) {
+            if cancel.load(Ordering::Acquire) {
+                self.discard()?;
+            }
+            return Err(Error::Blocked);
+        }
+        // admit drains the pending generation before the first fallible I/O.
+        self.admit(source.0.as_bytes(), limits, Some(cancel), Some(discovery))
+    }
+
     fn discard(&self) -> Result<()> {
+        self.waiting.borrow_mut().take();
         if let Some(mut pending) = self.pending.borrow_mut().take() {
             pending.worker.stop()?;
         }
@@ -460,19 +511,8 @@ impl BtBackend for Rasterbar {
         discovery: Discovery,
         cancel: &AtomicBool,
     ) -> Result<Manifest> {
-        if route(discovery).is_err()
-            || matches!(
-                discovery,
-                Discovery::TrackerTiers
-                    | Discovery::DhtWithTracker(_)
-                    | Discovery::PrivatePair(_, _)
-                    | Discovery::TrackerWithPex(_)
-            )
-        {
-            self.discard()?;
-            return Err(Error::Blocked);
-        }
-        self.admit(magnet.as_bytes(), limits, Some(cancel), Some(discovery))
+        let source = self.stage_magnet(magnet)?;
+        self.approve_magnet(&source, limits, discovery, cancel)
     }
 
     fn prepare(

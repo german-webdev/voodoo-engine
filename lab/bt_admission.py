@@ -324,3 +324,5 @@ if __name__ == "__main__":
             policy(cmd, inputs, seed)
             from bt_seeding import suite as seeding
             seeding(cmd, inputs)
+            from bt_privacy import suite as privacy
+            privacy(cmd, inputs, seed)

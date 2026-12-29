@@ -143,6 +143,43 @@ fn explicit_consent_and_revocation() {
 }
 
 #[test]
+fn pending_magnet_belongs_to_one_owner_and_generation() {
+    let mut a = backend();
+    let mut b = backend();
+    let uri = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000";
+    let stale = a.stage_magnet(uri).unwrap();
+    let source = a.stage_magnet(uri).unwrap();
+    let foreign = b.stage_magnet(uri).unwrap();
+    let cancel = AtomicBool::new(true);
+    for other in [&stale, &foreign] {
+        assert!(matches!(
+            a.approve_magnet(other, &limits(), Discovery::Tracker(0), &cancel),
+            Err(Error::Blocked)
+        ));
+    }
+    assert!(matches!(
+        a.approve_magnet(&source, &limits(), Discovery::Tracker(0), &cancel),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        a.approve_magnet(&source, &limits(), Discovery::Tracker(0), &cancel),
+        Err(Error::Blocked)
+    ));
+    b.inspect(RAW, &limits()).unwrap();
+    let digest = b.admitted_digest().unwrap();
+    assert!(matches!(
+        b.approve_magnet(&foreign, &limits(), Discovery::LabSeed, &cancel),
+        Err(Error::Blocked)
+    ));
+    assert_eq!(b.admitted_digest(), Some(digest));
+    assert!(matches!(
+        b.stage_magnet(&"x".repeat(4097)),
+        Err(Error::Invalid)
+    ));
+    assert!(b.admitted_digest().is_none());
+}
+
+#[test]
 fn read_only_seed_requires_a_positive_rate() {
     let mut b = backend();
     let raw = b"d8:announce31:http://127.0.0.1:19082/announce4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee";

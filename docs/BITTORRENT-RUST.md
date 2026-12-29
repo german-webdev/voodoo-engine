@@ -93,6 +93,16 @@ Require another explicit grant of the same published root. Inspect the retained 
 
 The witness requires two child lifetimes in each restart trial. It queues requests on a different piece after the pause. Compare both tracker cycles and both peer counts with the owner. Each format must still stop at eight cumulative blocks after publication. Hybrid also requires two active seconds across a 2.2 second pause. Measure the sum of connected intervals from handshake to EOF within one 250 ms block of the requested duration, excluding the gap. A replacement during pause must stop the task without another seed connection. In a separate case explicitly stop while suspended. Require refusal of the original root, no new worker, no second seed announce and no peer reconnect. Finally set 64 KiB/s, 30 seconds and 250 thousandths. The download has already satisfied this ratio, so no additional announce or connection is allowed.
 
+## Magnet consent and parallel transfers
+
+Staging a magnet revokes the previous pending source and drains its worker. An approval must refer to the current allocation, even if an earlier URI had identical bytes. Reject stale tracker and DHT approvals without consuming the new request. Cancellation revokes the pending generation. Synchronous resolution stages and approves a single request. Keep staging separate from an already running session and its storage lease.
+
+Run the [independent privacy trials](../lab/bt_privacy.py) after the policy and seed trials. Hold an unapproved hybrid magnet for at least 120 seconds with no worker, network destination or output. The positive tracker and DHT magnet cases still require their exact transcripts.
+
+For each format start a private tracker transfer and a public DHT transfer on one Rust owner with separate workers and grants. Use the same filename and length with different bytes. Supply a stale compact peer in the private resume hint and unused tracker endpoints. Require a live, choked private peer throughout public discovery and verification. Check the exact topic at every tracker, DHT node and peer. Send an unsolicited PEX referral to the private connection. Require disconnect and reconnection to the approved peer, no contact with the trap and both final trees independently verified. An earlier diagnostic expected the same connection to remain open after unsolicited PEX and received no payload.
+
+These checks cover the lab host and its approved numeric endpoints. They do not establish arbitrary DNS policy, a persistent global tracker configuration or the production consent interface.
+
 ## Evidence boundary
 
 The first Ubuntu CI run stopped during observer admission. A connected send lacked the expected address evidence. The single-threaded control client is now traced through close as well as connect. The observer correlates process, descriptor, protocol and destination, rejects reuse after close and checks endpoint or inode information when available.
