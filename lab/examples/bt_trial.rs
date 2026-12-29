@@ -23,6 +23,29 @@ fn trial() -> Result<(), Error> {
         args.next().unwrap(),
         args.next().unwrap(),
     );
+    let mut mode = args.next();
+    let mut transport = Transport::Tcp;
+    let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
+        Some("--tracker") => Discovery::Tracker(0),
+        Some("--tiers") => Discovery::TrackerTiers,
+        Some("--fallback") => Discovery::DhtWithTracker(0),
+        Some("--dht") => Discovery::Public {
+            dht: true,
+            pex: false,
+        },
+        Some("--utp") => {
+            transport = Transport::Utp;
+            Discovery::Tracker(0)
+        }
+        Some("--mixed") => {
+            transport = Transport::Mixed;
+            Discovery::Tracker(0)
+        }
+        _ => Discovery::LabSeed,
+    };
+    if discovery != Discovery::LabSeed {
+        mode = None;
+    }
     let limits = Limits {
         metadata_bytes: 16 << 20,
         files: 100_000,
@@ -42,7 +65,7 @@ fn trial() -> Result<(), Error> {
         backend.resolve(
             std::str::from_utf8(&raw).map_err(|_| Error::Invalid)?,
             &limits,
-            Discovery::LabSeed,
+            discovery,
             &cancel,
         )
     } else {
@@ -50,6 +73,10 @@ fn trial() -> Result<(), Error> {
     };
     let manifest = match inspected {
         Ok(manifest) => manifest,
+        Err(Error::PrivateConflict) if discovery != Discovery::LabSeed => {
+            println!("private-conflict");
+            return Ok(());
+        }
         Err(Error::Invalid | Error::PrivateConflict) => {
             println!("rejected");
             return Ok(());
@@ -62,7 +89,7 @@ fn trial() -> Result<(), Error> {
     };
     let digest = backend.admitted_digest().ok_or(Error::Unconfirmed)?;
     println!("admitted {}", hex(&digest));
-    if let Some(mode) = args.next() {
+    if let Some(mode) = mode {
         assert!(raw.starts_with(b"magnet:"));
         assert!(manifest.files.len() > 2);
         println!("manifest {}", hex(&manifest.id));
@@ -89,8 +116,8 @@ fn trial() -> Result<(), Error> {
         resume: None,
     };
     let policy = Policy {
-        discovery: Discovery::LabSeed,
-        transport: Transport::Tcp,
+        discovery,
+        transport,
         seed: Seed::Off,
         upload_bytes_per_second: None,
     };
@@ -100,7 +127,7 @@ fn trial() -> Result<(), Error> {
         grant,
         policy,
     )?;
-    if !raw.starts_with(b"magnet:") {
+    if discovery == Discovery::LabSeed && !raw.starts_with(b"magnet:") {
         let next = backend.inspect(&raw, &limits)?;
         let other = tempfile::tempdir_in(".").map_err(|_| Error::Storage)?;
         let other = other.path().canonicalize().map_err(|_| Error::Storage)?;

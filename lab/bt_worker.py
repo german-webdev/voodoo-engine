@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bt_adapter import cancelled, open_handle, select
 from bt_isolated import guard
 from bt_recheck import recheck
-from bt_resolve import PEER, resolve
+from bt_resolve import resolve
+from bt_discovery import Discovery, PrivateConflict, V4
 from bt_strict import LIMITS, check, inspect
 
 
@@ -35,7 +36,7 @@ def admit():
     raw = sys.stdin.buffer.read(n)
     check(len(raw) == n, "truncated input")
     if request["resolve"]:
-        admitted = resolve(raw, cancelled, limits)
+        admitted = resolve(raw, cancelled, limits, request["route"])
     else:
         admitted = inspect(raw, limits)
     layout = admitted.layout
@@ -46,13 +47,13 @@ def admit():
     return admitted
 
 
-def binding():
+def binding(module=None):
     guard()
     pins = {(3, 10): "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87",
             (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
     if sys.platform == "win32":
         pins = {(3, 13): "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7"}
-    path = Path(sys.argv[1])
+    path = Path(module if module is not None else sys.argv[1])
     check(sha256(path.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]), "module")
     spec = spec_from_file_location("libtorrent", path)
     lt = module_from_spec(spec)
@@ -98,11 +99,18 @@ def serve(admitted):
     if msg["op"] == "shutdown":
         reply()
         return
-    check(msg["op"] == "prepare" and not admitted.layout.private, "prepare")
+    route = msg["route"]
+    check(msg["op"] == "prepare" and (not admitted.layout.private or type(route) is int), "prepare")
     root = Path(msg["root"])
     lt = binding()
-    session, handle, indices, count = open_handle(lt, admitted, root)
     layout = admitted.layout
+    source = Discovery(route, (layout.v1 or layout.v2)[:20], admitted.tiers,
+                       sum(f.size for f in layout.files))
+    host = source.targets[0][1] if source.targets else V4
+    check(all(t[1] == host for t in source.targets), "mixed address families")
+    session, handle, indices, count = open_handle(lt, admitted, root, msg["transport"], host)
+    fallback = msg["transport"] == "mixed"
+    peer = None
     running = False
     retry = 0
     wanted = []
@@ -126,8 +134,11 @@ def serve(admitted):
                         break
                     check(time.monotonic() < deadline, "selection timeout")
                     time.sleep(.01)
+                peer = source.start(handle.status().total_wanted_done)
                 handle.resume()
-                handle.connect_peer(PEER)
+                handle.connect_peer(peer)
+                last_payload = handle.status().total_payload_download
+                last_change = time.monotonic()
                 running = True
                 retry = time.monotonic()+1
             elif op == "sample":
@@ -136,8 +147,21 @@ def serve(admitted):
                 progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 observed = msg["files"]
                 done = running and finished(status, progress, layout, indices, wanted)
+                if running and not done and fallback:
+                    now = time.monotonic()
+                    if status.total_payload_download != last_payload:
+                        last_payload = status.total_payload_download
+                        last_change = now
+                    elif now-last_change >= 3:
+                        # Retire an established but black-holed uTP path as well as a lost SYN.
+                        pause_and_flush(lt, session, handle)
+                        session.apply_settings(dict(enable_outgoing_utp=False))
+                        handle.resume()
+                        handle.connect_peer(peer)
+                        retry = now+1
+                        fallback = False
                 if running and not done and not status.num_peers and time.monotonic() >= retry:
-                    handle.connect_peer(PEER)
+                    handle.connect_peer(peer)
                     retry = time.monotonic()+1
                 session.pop_alerts()
                 reply(verified=sum(progress[indices[i]] for i in observed),
@@ -146,6 +170,7 @@ def serve(admitted):
             elif op == "pause":
                 check(running, "not running")
                 pause_and_flush(lt, session, handle)
+                source.stop(handle.status().total_wanted_done)
                 running = False
             elif op == "recheck":
                 check(not running, "pause first")
@@ -155,6 +180,7 @@ def serve(admitted):
             reply()
     finally:
         session.remove_torrent(handle)
+        source.stop()
     reply()
 
 
@@ -163,7 +189,9 @@ if __name__ == "__main__":
         value = admit()
     except InterruptedError:
         reply(error="cancelled")
-    except ValueError:
+    except PrivateConflict:
+        reply(error="private")
+    except (OSError, ValueError):
         reply(error="invalid")
     else:
         try:

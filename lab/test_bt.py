@@ -18,6 +18,53 @@ from verify import bencode
 
 
 class Corpus(unittest.TestCase):
+    def test_discovery_consent(self):
+        from bt_discovery import Discovery, V4, V6, parse_magnet, peer_list
+        url = b"http://127.0.0.1:19082/announce"
+        topic = bytes(20)
+        magnet = b"magnet:?xt=urn:btih:"+b"a"*40+b"&tr="+url
+        self.assertEqual(parse_magnet(magnet, 0)[1], ((url,),))
+        for route in ("dht", "seed", "tiers", True):
+            with self.assertRaises(ValueError):
+                parse_magnet(magnet, route)
+        for route in ("tiers", 1, {"fallback": 1}):
+            with self.assertRaises(ValueError):
+                Discovery(route, topic, ((url, b"http://outside.invalid/announce"),), 1)
+        for peer in ([{b"ip": V4.encode(), b"port": 53}], b"short",
+                     socket.inet_aton(V4)+b"\x4b\x03"+socket.inet_aton("192.0.2.1")+b"\x4b\x03"):
+            with self.assertRaises(ValueError):
+                peer_list({b"peers": peer}, V4)
+        self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), (V6, 19203))
+
+    def test_dht_cache_and_consent(self):
+        from bt_discovery import Dht, Discovery, V4
+        url = b"http://127.0.0.1:19082/announce"
+        topic = bytes(20)
+        for last in (None, b"broken", ("192.0.2.1", 19102), 53, 19102):
+            dht = Dht()
+            dht.last = last
+            reply = {b"values": [socket.inet_aton(V4)+b"\x4b\x03"]}
+            with patch("bt_discovery.socket.socket"), patch.object(dht, "query", return_value=reply) as query:
+                self.assertEqual(dht.lookup(topic), (V4, 19203))
+                self.assertEqual(query.call_count, 1)
+                self.assertEqual(query.call_args.args[1], 19102 if last == 19102 else 19100)
+        with self.assertRaises(ValueError):
+            Discovery({"fallback": 1}, topic, ((url,),), 1)
+        self.assertEqual(Discovery("dht", topic, ((url,),), 1).targets, [])
+
+    def test_discovery_observer(self):
+        from bt_network import audit
+        end = "+++ exited with 0 +++"
+        trace = ('connect(5<TCPv6:[10]>, {sa_family=AF_INET6, sin6_port=htons(19082), '
+                 'inet_pton(AF_INET6, "::1", &sin6_addr)}, 28) = 0')
+        expected = {("TCP", "connect", "::1", 19082)}
+        audit([[trace, end]], expected, set())
+        for extra in (trace.replace("::1", "::2"), trace.replace("19082", "53"),
+                      "listen(5<TCP:[10]>, 5) = 0", "write(8<TCP:[11]>, ..., 1) = 1",
+                      "accept(5<TCP:[127.0.0.1:19300]>, NULL, NULL) = -1 EAGAIN (retry)"):
+            with self.assertRaises(ValueError):
+                audit([[trace, extra, end]], expected, set())
+
     def test_inventory(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work) / "inputs"

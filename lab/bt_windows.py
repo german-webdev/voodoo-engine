@@ -66,8 +66,13 @@ def observe(records, allowed, negative, workers):
     attempts = set()
     for op, protocol, raw in records["attempts"]:
         address = bytes.fromhex(raw)
-        require(len(address) >= 16 and address[:2] == b"\x02\x00", "non-IPv4 target")
-        host, port = socket.inet_ntoa(address[4:8]), int.from_bytes(address[2:4], "big")
+        port = int.from_bytes(address[2:4], "big")
+        if address[:2] == b"\x17\x00":
+            require(len(address) >= 28 and not any(address[24:28]), "invalid IPv6 socket")
+            host = socket.inet_ntop(socket.AF_INET6, address[8:24])
+        else:
+            require(len(address) >= 16 and address[:2] == b"\x02\x00", "unknown address")
+            host = socket.inet_ntoa(address[4:8])
         require(op in (1007, 1013, 1018, 1021), "unknown AFD operation")
         require(protocol in (socket.IPPROTO_UDP, socket.IPPROTO_TCP), "unknown transport")
         proto = "UDP" if protocol == socket.IPPROTO_UDP else "TCP"
@@ -75,9 +80,13 @@ def observe(records, allowed, negative, workers):
         attempts.add((proto, operation, host, port))
     packets = set()
     for event, ip, port in records["traffic"]:
-        require(event in (10, 12, 42), "unexpected network operation")
-        packets.add(("UDP" if event == 42 else "TCP",
-                     socket.inet_ntoa(ip.to_bytes(4, "little")), socket.ntohs(port)))
+        if event in (26, 28, 58):
+            require(type(ip) is str and ip == "::1", "unexpected IPv6 traffic")
+            host = ip
+        else:
+            require(event in (10, 12, 42), "unexpected network operation")
+            host = socket.inet_ntoa(ip.to_bytes(4, "little"))
+        packets.add(("UDP" if event in (42, 58) else "TCP", host, socket.ntohs(port)))
     require(attempts == allowed, "socket target mismatch")
     require(packets == (set() if negative else expected), "kernel traffic mismatch")
 
@@ -135,7 +144,10 @@ def trace(allowed, negative=False, workers=0):
         reader = Path(__file__).with_name("bt_events.ps1")
         result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
                                  reader.read_text(encoding="utf-8")],
-                                env=dict(os.environ, VE_ETL=str(path), VE_CLIENT=str(client[0])),
+                                env=dict(os.environ, VE_ETL=str(path), VE_CLIENT=str(client[0]),
+                                         VE_SUPERVISOR=str(os.getpid()),
+                                         VE_UTP="probe" if ("UDP", "sendto", "127.0.0.1", 19203)
+                                         in allowed else ""),
                                 capture_output=True, check=True, timeout=300)
         observe(json.loads(result.stdout), allowed, negative, workers)
 

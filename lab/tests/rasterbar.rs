@@ -110,9 +110,9 @@ fn explicit_consent_and_revocation() {
     ));
     for d in [
         Discovery::Silent,
-        Discovery::Tracker(0),
+        Discovery::TrackerTiers,
         Discovery::Public {
-            dht: true,
+            dht: false,
             pex: false,
         },
     ] {
@@ -120,6 +120,19 @@ fn explicit_consent_and_revocation() {
         assert!(matches!(
             b.resolve("magnet:?", &limits(), d, &cancel),
             Err(Error::Blocked)
+        ));
+        assert!(b.admitted_digest().is_none());
+    }
+    for d in [
+        Discovery::Tracker(0),
+        Discovery::Public {
+            dht: true,
+            pex: false,
+        },
+    ] {
+        assert!(matches!(
+            b.resolve("magnet:?", &limits(), d, &cancel),
+            Err(Error::Cancelled)
         ));
         assert!(b.admitted_digest().is_none());
     }
@@ -157,15 +170,25 @@ fn reject_before_opening_a_grant() {
             Err(Error::Invalid)
         ));
     }
+    for discovery in [
+        Discovery::Silent,
+        Discovery::Tracker(0),
+        Discovery::TrackerTiers,
+    ] {
+        assert!(matches!(
+            b.prepare(
+                &m,
+                select(vec![0]),
+                grant(),
+                Policy {
+                    discovery,
+                    ..policy()
+                }
+            ),
+            Err(Error::Blocked)
+        ));
+    }
     for p in [
-        Policy {
-            transport: Transport::Utp,
-            ..policy()
-        },
-        Policy {
-            transport: Transport::Mixed,
-            ..policy()
-        },
         Policy {
             seed: Seed::UntilStopped,
             ..policy()

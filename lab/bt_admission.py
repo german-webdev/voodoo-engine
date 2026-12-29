@@ -82,9 +82,10 @@ def seed(listener, done, top, files, events, wd, fault, requested):
             channel = None
             for msg in frames(sock, events):
                 if msg.startswith(b"\x14\0"):
-                    channel = decode(msg[2:])[b"m"][b"ut_metadata"]
+                    channel = decode(msg[2:])[b"m"].get(b"ut_metadata")
                 elif msg.startswith(b"\x14\3"):
-                    require(fault != "resolved", "metadata repeated after admission")
+                    require(fault != "resolved" and type(channel) is int and 0 < channel < 256,
+                            "unexpected metadata request")
                     query = decode(msg[2:])
                     i = query[b"piece"]
                     require(query[b"msg_type"] == 0 and 0 <= i*16384 < len(info), "metadata")
@@ -291,3 +292,9 @@ if __name__ == "__main__":
         sources(Path(sys.argv[3]).resolve())
         from bt_magnets import suite as magnets
         magnets(cmd, seed, check_subset)
+        from bt_routes import suite as routes
+        with tempfile.TemporaryDirectory() as work:
+            inputs = Path(work)/"inputs"
+            build(inputs)
+            inventory(inputs, full=False)
+            routes(cmd, Path(sys.argv[3]).resolve(), inputs, seed, check_subset)

@@ -174,6 +174,7 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
     if fields.contains_key("error") {
         return Err(match (fields.len(), value["error"].as_str()) {
             (1, Some("invalid")) => Error::Invalid,
+            (1, Some("private")) => Error::PrivateConflict,
             (1, Some("cancelled")) => Error::Cancelled,
             _ => Error::Unconfirmed,
         });
@@ -233,7 +234,22 @@ impl Drop for Worker {
     }
 }
 
+fn route(discovery: Discovery) -> Result<Value> {
+    match discovery {
+        Discovery::LabSeed => Ok(json!("seed")),
+        Discovery::Tracker(index) => Ok(json!(index)),
+        Discovery::TrackerTiers => Ok(json!("tiers")),
+        Discovery::DhtWithTracker(index) => Ok(json!({"fallback": index})),
+        Discovery::Public {
+            dht: true,
+            pex: false,
+        } => Ok(json!("dht")),
+        _ => Err(Error::Blocked),
+    }
+}
+
 struct Pending {
+    resolved_by: Option<Discovery>,
     manifest: Manifest,
     digest: [u8; 32],
     worker: Worker,
@@ -302,7 +318,13 @@ impl Rasterbar {
         Ok(())
     }
 
-    fn admit(&self, raw: &[u8], limits: &Limits, cancel: Option<&AtomicBool>) -> Result<Manifest> {
+    fn admit(
+        &self,
+        raw: &[u8],
+        limits: &Limits,
+        cancel: Option<&AtomicBool>,
+        resolved_by: Option<Discovery>,
+    ) -> Result<Manifest> {
         self.discard()?;
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(Error::Cancelled);
@@ -316,7 +338,7 @@ impl Rasterbar {
         let mut worker = Worker::start(self)?;
         let mut report = worker.call(
             json!({
-                "resolve": cancel.is_some(), "size": raw.len(),
+                "route": resolved_by.map(route).transpose()?, "resolve": cancel.is_some(), "size": raw.len(),
                 "limits": {"metadata_bytes": limits.metadata_bytes, "pieces": limits.pieces,
                     "files": limits.files, "path_bytes": limits.path_bytes,
                     "payload_bytes": limits.payload_bytes}
@@ -330,6 +352,7 @@ impl Rasterbar {
         }
         let manifest = manifest(report)?;
         self.pending.replace(Some(Pending {
+            resolved_by,
             manifest: manifest.clone(),
             digest,
             worker,
@@ -363,10 +386,15 @@ impl BtBackend for Rasterbar {
         let formats = vec![Format::V1, Format::V2, Format::Hybrid];
         Capabilities {
             build: BUILD.into(),
-            features: vec!["explicit-lab-seed".into(), "process-owner".into()],
+            features: vec![
+                "explicit-lab-seed".into(),
+                "process-owner".into(),
+                "lab-trackers".into(),
+                "lab-dht".into(),
+            ],
             magnets: formats.clone(),
             metainfo: formats,
-            transports: vec![Transport::Tcp],
+            transports: vec![Transport::Tcp, Transport::Utp, Transport::Mixed],
             private_isolation: false,
             metadata_only: true,
             selection: true,
@@ -379,7 +407,7 @@ impl BtBackend for Rasterbar {
     }
 
     fn inspect(&self, torrent: &[u8], limits: &Limits) -> Result<Manifest> {
-        self.admit(torrent, limits, None)
+        self.admit(torrent, limits, None, None)
     }
 
     fn resolve(
@@ -389,11 +417,16 @@ impl BtBackend for Rasterbar {
         discovery: Discovery,
         cancel: &AtomicBool,
     ) -> Result<Manifest> {
-        if discovery != Discovery::LabSeed {
+        if route(discovery).is_err()
+            || matches!(
+                discovery,
+                Discovery::TrackerTiers | Discovery::DhtWithTracker(_)
+            )
+        {
             self.discard()?;
             return Err(Error::Blocked);
         }
-        self.admit(magnet.as_bytes(), limits, Some(cancel))
+        self.admit(magnet.as_bytes(), limits, Some(cancel), Some(discovery))
     }
 
     fn prepare(
@@ -403,18 +436,27 @@ impl BtBackend for Rasterbar {
         grant: Grant<'_>,
         policy: Policy,
     ) -> Result<Box<dyn Session>> {
-        if policy.discovery != Discovery::LabSeed {
-            return Err(Error::Blocked);
-        }
-        if policy.transport != Transport::Tcp
+        let discovery = route(policy.discovery)?;
+        let privacy = if manifest.private {
+            Privacy::Private
+        } else {
+            Privacy::Public
+        };
+        let count = manifest.trackers.iter().map(Vec::len).sum::<usize>();
+        policy
+            .discovery
+            .authorize(privacy, u32::try_from(count).map_err(|_| Error::Invalid)?)?;
+        if (manifest.private && policy.transport != Transport::Tcp)
             || !matches!(policy.seed, Seed::Off)
             || policy.upload_bytes_per_second.is_some()
         {
             return Err(Error::Unsupported);
         }
-        if manifest.private {
-            return Err(Error::PrivateConflict);
-        }
+        let transport = match policy.transport {
+            Transport::Tcp => "tcp",
+            Transport::Utp => "utp",
+            Transport::Mixed => "mixed",
+        };
         if self
             .epochs
             .get(&grant.task)
@@ -427,11 +469,18 @@ impl BtBackend for Rasterbar {
         if slot.as_ref().is_none_or(|p| p.manifest != *manifest) {
             return Err(Error::Invalid);
         }
+        if slot
+            .as_ref()
+            .and_then(|p| p.resolved_by)
+            .is_some_and(|d| d != policy.discovery)
+        {
+            return Err(Error::Blocked);
+        }
         let lock = claim(grant.staging_root, manifest)?;
         let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
         pending.worker.call(
-            json!({"op":"prepare", "root":grant.staging_root}),
+            json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport}),
             &[],
             None,
         )?;
