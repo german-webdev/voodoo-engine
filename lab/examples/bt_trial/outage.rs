@@ -1,0 +1,148 @@
+//! A single acquisition slot. Reuse staging only after the previous worker has exited.
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+use ve_lab::{bt::*, rasterbar::Rasterbar};
+
+const PREFIX: u64 = 8 << 20;
+
+fn acquire(
+    backend: &mut Rasterbar,
+    limits: &Limits,
+    raw: &[u8],
+    task: u64,
+    epoch: u64,
+) -> Result<Box<dyn Session>, Error> {
+    let manifest = backend.inspect(raw, limits)?;
+    if manifest.private || manifest.files.len() != 1 {
+        return Err(Error::Invalid);
+    }
+    let dir = if task == 1 { "payload" } else { "other" };
+    let cwd = std::env::current_dir().map_err(|_| Error::Storage)?;
+    backend.prepare(
+        &manifest,
+        Selection {
+            manifest: manifest.id,
+            files: vec![0],
+        },
+        Grant {
+            task,
+            epoch,
+            staging_root: &cwd.join(dir),
+            resume: None,
+        },
+        Policy {
+            discovery: Discovery::Tracker(0),
+            transport: Transport::Tcp,
+            seed: Seed::Off,
+            upload_bytes_per_second: None,
+        },
+    )
+}
+
+fn tick(start: Instant, seconds: u64) -> Result<(), Error> {
+    if start.elapsed() > Duration::from_secs(seconds) {
+        return Err(Error::Unconfirmed);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    Ok(())
+}
+
+fn finish(mut session: Box<dyn Session>, previous: u64) -> Result<Instant, Error> {
+    let start = Instant::now();
+    let mut first = None;
+    loop {
+        let sample = session.sample()?;
+        if sample.verified_selected > previous {
+            first.get_or_insert_with(Instant::now);
+        }
+        if matches!(sample.state, State::Verified) {
+            break;
+        }
+        tick(start, 45)?;
+    }
+    session.pause()?;
+    session.recheck(&AtomicBool::new(false))?;
+    session.shutdown()?;
+    first.ok_or(Error::Unconfirmed)
+}
+
+pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(), Error> {
+    let mut second = Vec::new();
+    File::open("second")
+        .and_then(|f| {
+            f.take(limits.metadata_bytes as u64 + 1)
+                .read_to_end(&mut second)
+        })
+        .map_err(|_| Error::Storage)?;
+    let mut slot = acquire(backend, limits, input, 1, 1)?;
+    slot.run(1)?;
+    let start = Instant::now();
+    let mut prefix = None;
+    let mut stalled = None;
+    loop {
+        let sample = slot.sample()?;
+        if sample.verified_selected == PREFIX && prefix.is_none() {
+            prefix = Some(Instant::now());
+            File::create_new("prefix").map_err(|_| Error::Storage)?;
+        }
+        if prefix.is_some() && sample.verified_selected != PREFIX {
+            return Err(Error::Unconfirmed);
+        }
+        match sample.state {
+            State::Running if stalled.is_none() => {}
+            State::Stalled(Stall::AfterProgress) if prefix.is_some() => {
+                if stalled.is_none() {
+                    stalled = Some(Instant::now());
+                    File::create_new("stalled").map_err(|_| Error::Storage)?;
+                }
+            }
+            State::WaitingPeers if stalled.is_some() => break,
+            _ => return Err(Error::Unconfirmed),
+        }
+        tick(start, 85)?;
+    }
+    let prefix = prefix.ok_or(Error::Unconfirmed)?;
+    let waiting = Instant::now();
+    slot.pause()?;
+    if slot.checkpoint()?.is_some() {
+        return Err(Error::Unconfirmed);
+    }
+    slot.shutdown()?;
+    assert_eq!(slot.run(1), Err(Error::Blocked));
+    File::create_new("released").map_err(|_| Error::Storage)?;
+    let handed = Instant::now();
+    slot = acquire(backend, limits, &second, 2, 1)?;
+    slot.run(1)?;
+    finish(slot, 0)?;
+    File::create_new("finished").map_err(|_| Error::Storage)?;
+
+    // The supervisor signals availability, never a peer address. Only the new
+    // grant's approved tracker can supply an endpoint.
+    while !Path::new("available")
+        .try_exists()
+        .map_err(|_| Error::Storage)?
+    {
+        tick(prefix, 125)?;
+    }
+    let ready = Instant::now();
+    slot = acquire(backend, limits, input, 1, 2)?;
+    assert_eq!(slot.run(1), Err(Error::Blocked));
+    let granted = Instant::now();
+    slot.run(2)?;
+    let discovered = Instant::now();
+    let first = finish(slot, PREFIX)?;
+    println!(
+        "outage {} {} {} {} {} {} {}",
+        (stalled.ok_or(Error::Unconfirmed)? - prefix).as_millis(),
+        (waiting - prefix).as_millis(),
+        (handed - waiting).as_millis(),
+        (granted - ready).as_millis(),
+        (discovered - granted).as_millis(),
+        (first - discovered).as_millis(),
+        prefix.elapsed().as_millis()
+    );
+    Ok(())
+}

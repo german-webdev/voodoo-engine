@@ -2,6 +2,7 @@
 from functools import partial
 from hashlib import sha1, sha256
 from pathlib import Path
+import os
 import socket
 from struct import unpack
 import sys
@@ -327,3 +328,6 @@ if __name__ == "__main__":
             seeding(cmd, inputs)
             from bt_privacy import suite as privacy
             privacy(cmd, inputs, seed)
+            if os.environ.get("VE_BT_OUTAGE") == "1":
+                from bt_outage import suite as outage
+                outage(cmd, inputs, seed)

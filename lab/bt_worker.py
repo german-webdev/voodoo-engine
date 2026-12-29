@@ -108,6 +108,43 @@ def finished(lt, status, progress, layout, indices, wanted):
             all(progress[indices[i]] == layout.files[i].size for i in wanted))
 
 
+class Outage:
+    """One public TCP file. Count new high water marks, never retransmitted bytes."""
+    def __init__(self):
+        self.useful = self.verified = 0
+        self.last_block = self.last_piece = self.absent = None
+        self.retry = self.attempt = 0
+
+    def sample(self, now, checking, peers, useful, verified):
+        if checking:
+            self.last_block = self.absent = None
+            return "none"
+        if verified > self.verified:
+            self.verified, self.last_piece = verified, now
+        if useful > self.useful:
+            self.useful, self.last_block = useful, now
+            self.absent = None
+            self.attempt = 0
+        if self.last_block is None:
+            self.last_block = now
+        if peers:
+            self.absent = None
+        elif self.absent is None:
+            self.absent, self.retry = now, now+2
+        if self.useful and now-self.last_block >= 30:
+            if self.absent is not None and now-self.absent >= 60:
+                return "waiting_peers"
+            return "after_progress"
+        return "none"
+
+    def probe(self, now):
+        if self.absent is None or now < self.retry:
+            return False
+        self.retry = now+(4, 8, 16, 30, 60)[min(self.attempt, 4)]
+        self.attempt += 1
+        return True
+
+
 def serve(admitted):
     msg = receive()
     if msg["op"] == "shutdown":
@@ -227,6 +264,7 @@ def serve(admitted):
     peer = None
     resume_upload = False
     waiting = None
+    outage = None
     running = False
     retry = 0
     wanted = []
@@ -278,6 +316,10 @@ def serve(admitted):
                     restore_upload()
                     resume_upload = False
                 wait_empty = type(route) is int and not layout.private and transport == "tcp"
+                outage = Outage() if wait_empty and rate is None and len(layout.files) == 1 else None
+                if outage is not None:
+                    handle.set_flags(lt.torrent_flags.apply_ip_filter)
+                    session.set_ip_filter(lt.ip_filter())
                 peer = source.start(handle.status().total_wanted_done, wait_empty=wait_empty)
                 if wait_empty and peer is None:
                     # Do not let a previous selection's native peer list bypass the wait.
@@ -332,15 +374,42 @@ def serve(admitted):
                         connect(peer)
                         retry = now+1
                         fallback = False
-                if running and not done and waiting is None and not status.num_peers and time.monotonic() >= retry:
+                alerts = session.pop_alerts()
+                stall = "none"
+                peers = status.num_peers
+                now = time.monotonic()
+                probe = now >= retry
+                if waiting is not None:
+                    if now-waiting >= 30:
+                        stall = "no_candidates"
+                elif running and not done and outage is not None:
+                    checking = status.state in (status.checking_files, status.checking_resume_data)
+                    paused = bool(status.flags & lt.torrent_flags.paused)
+                    useful = handle.file_progress()[indices[0]]
+                    # A reconnect attempt without a completed handshake is not a source.
+                    pending = lt.peer_info.handshake | lt.peer_info.connecting
+                    peers = sum(not (p.flags & pending) for p in handle.get_peer_info())
+                    stall = outage.sample(now, checking or paused, peers,
+                                          useful, progress[indices[0]])
+                    # connect_peer adds the endpoint to a native retry list. Evict
+                    # the disconnected peer from this single-handle session until
+                    # the next probe. The binding does not expose clear_peers.
+                    if not peers and any(isinstance(a, (lt.peer_disconnected_alert, lt.peer_error_alert))
+                                         for a in alerts):
+                        blocked = lt.ip_filter()
+                        blocked.add_rule(host, host, 1)
+                        session.set_ip_filter(blocked)
+                    probe = not status.num_peers and stall != "waiting_peers" and outage.probe(now)
+                if running and not done and waiting is None and not status.num_peers and probe:
                     if source.candidates:
                         peer = source.candidates.pop(0)
+                    if outage is not None:
+                        session.set_ip_filter(lt.ip_filter())
                     connect(peer)
                     retry = time.monotonic()+1
-                session.pop_alerts()
                 reply(verified=sum(progress[indices[i]] for i in observed),
-                      peers=status.num_peers, uploaded=source.uploaded, done=done,
-                      no_candidates=waiting is not None and time.monotonic()-waiting >= 30)
+                      peers=peers, uploaded=source.uploaded, done=done,
+                      stall=stall)
                 continue
             elif op == "pause":
                 check(running, "not running")

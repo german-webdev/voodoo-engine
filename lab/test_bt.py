@@ -36,6 +36,26 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_outage_clocks(self):
+        from bt_worker import Outage
+        clock = Outage()
+        def sample(t, useful=32, peers=0, checking=False):
+            return clock.sample(t, checking, peers, useful, 16)
+        self.assertEqual(sample(0), "none")
+        self.assertEqual([t for t in range(61) if clock.probe(t)], [2, 6, 14, 30, 60])
+        self.assertEqual(sample(29, 16), "none")
+        self.assertEqual(sample(30), "after_progress")
+        self.assertEqual(sample(59), "after_progress")
+        self.assertEqual(sample(60), "waiting_peers")
+        self.assertEqual(sample(61, 48, 1), "none")
+        self.assertEqual((clock.last_piece, clock.last_block), (0, 61))
+        self.assertEqual(sample(121, 48, 1), "after_progress")
+        self.assertEqual(sample(122, 48), "after_progress")
+        self.assertEqual(sample(182, 48, checking=True), "none")
+        self.assertFalse(clock.probe(183))
+        self.assertEqual(sample(250, 48), "none")
+        self.assertEqual(sample(310, 48), "waiting_peers")
+
     def test_single_tracker_empty_refresh(self):
         from bt_discovery import Discovery, V4
         tiers = ((b"http://127.0.0.1:19082/announce",),)

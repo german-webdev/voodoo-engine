@@ -2,6 +2,11 @@
 # Stage the build as the invoking user. Only the ephemeral network setup needs root.
 set -euo pipefail
 test "$(id -u)" != 0
+outage=0
+if (( $# )); then
+    test "$#" = 1 && test "$1" = --outage || exit 2
+    outage=1
+fi
 grep -qx 'ID=ubuntu' /etc/os-release
 grep -qx 'VERSION_ID="24.04"' /etc/os-release
 test "$(uname -m)" = x86_64
@@ -38,9 +43,9 @@ if ! sudo -- /usr/bin/unshare --net /bin/sh -ec '
     /usr/sbin/ip link set lo up
     exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
         --bounding-set=-all /usr/bin/env -i PATH="/usr/bin:/bin:$3/observer/usr/bin" \
-        HOME="$3" TMPDIR="$3" VE_PARENT_NET="$4" /usr/bin/python3 -B lab/bt_admission.py \
+        HOME="$3" TMPDIR="$3" VE_PARENT_NET="$4" VE_BT_OUTAGE="$5" /usr/bin/python3 -B lab/bt_admission.py \
         "$3/binding" target/debug/examples/bt_trial target/debug/examples/bt_inspect
-' bt-trial "$(id -u)" "$(id -g)" "$work" "$(readlink /proc/self/ns/net)" >"$work/results" 2>"$work/diagnostics"; then
+' bt-trial "$(id -u)" "$(id -g)" "$work" "$(readlink /proc/self/ns/net)" "$outage" >"$work/results" 2>"$work/diagnostics"; then
     echo "Live BT trial failed"
     grep -Ec '^verified discovery ' "$work/results" || true
     grep -E '^BT failure (admit|prepare|run|sample|pause|recheck|shutdown)$' "$work/diagnostics" || true
@@ -64,6 +69,11 @@ test "$(grep -c '^Policy lab .* passed$' "$work/results")" = 15
 test "$(grep -c '^Read-only lab .* passed$' "$work/results")" = 16
 test "$(grep -c '^Consent lab 120 seconds passed$' "$work/results")" = 1
 for kind in v1 v2 hybrid; do
+    if (( outage )); then
+        pattern="^Outage lab $kind ms ([0-9]+ ){7}retries [0-9]+ passed$"
+        test "$(grep -Ec "$pattern" "$work/results")" = 1
+        grep -E "$pattern" "$work/results"
+    fi
     test "$(grep -Fxc "Tracker wait $kind passed" "$work/results")" = 1
     test "$(grep -Fxc "Policy lab $kind upload-pause passed" "$work/results")" = 1
     test "$(grep -Fxc "Concurrent lab $kind passed" "$work/results")" = 1

@@ -1,4 +1,6 @@
 //! One trial owned by Rust. Only launch via the isolated supervisor.
+#[path = "bt_trial/outage.rs"]
+mod outage;
 #[path = "bt_trial/privacy.rs"]
 mod privacy;
 
@@ -107,6 +109,7 @@ fn trial() -> Result<(), Error> {
         })
         .map_err(|_| Error::Storage)?;
     match mode.as_deref().and_then(|p| p.to_str()) {
+        Some("--outage") => return outage::trial(&mut backend, &limits, &raw),
         Some("--silence") => return privacy::silence(&mut backend, &limits, &raw),
         Some("--parallel") => return privacy::concurrent(&mut backend, &limits, &raw),
         _ => {}
