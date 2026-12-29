@@ -32,7 +32,7 @@ if ! sudo -- /usr/bin/unshare --net /bin/sh -ec '
         "$3/wheel" target/debug/examples/bt_trial
 ' bt-trial "$(id -u)" "$(id -g)" "$work" "$(readlink /proc/self/ns/net)" >"$work/results" 2>"$work/diagnostics"; then
     echo "Live BT trial failed"
-    grep -E '^BT (channel )?failure (admit|prepare|run|sample|pause|recheck|shutdown)$' "$work/diagnostics" || true
+    grep -E '^BT failure (admit|prepare|run|sample|pause|recheck|shutdown)$' "$work/diagnostics" || true
     grep -Ec '^restart .* blocks' "$work/results" || true
     grep -E '^(Error: [A-Za-z]+|ValueError: [A-Za-z -]+|AssertionError)$' "$work/diagnostics" || true
     grep -E '^ValueError: (unexpected write|unclassified syscall): [a-z0-9_]+$' "$work/diagnostics" || true

@@ -86,6 +86,15 @@ impl Worker {
     }
 
     fn call(&mut self, msg: Value, body: &[u8], cancel: Option<&AtomicBool>) -> Result<Value> {
+        let result = self.exchange(&msg, body, cancel);
+        if matches!(result, Err(Error::Unconfirmed)) {
+            // Only the owner's fixed operation names can reach diagnostics.
+            eprintln!("BT failure {}", msg["op"].as_str().unwrap_or("admit"));
+        }
+        result
+    }
+
+    fn exchange(&mut self, msg: &Value, body: &[u8], cancel: Option<&AtomicBool>) -> Result<Value> {
         if self.retired {
             return Err(Error::Unconfirmed);
         }
@@ -110,18 +119,13 @@ impl Worker {
             match self.replies.recv_timeout(TICK) {
                 Ok(value) => {
                     let result = validate_reply(value, op);
-                    if result == Err(Error::Unconfirmed) {
-                        // Only the owner's fixed operation names can reach diagnostics.
-                        eprintln!("BT failure {}", op.unwrap_or("admit"));
-                    }
-                    if result.is_err() {
+                    if result.is_err() || op == Some("shutdown") {
                         self.wait_exit()?;
                     }
                     return result;
                 }
                 Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
                 _ => {
-                    eprintln!("BT channel failure {}", op.unwrap_or("admit"));
                     self.abort();
                     return Err(Error::Unconfirmed);
                 }
@@ -150,7 +154,7 @@ impl Worker {
 
     fn stop(&mut self) -> Result<()> {
         self.call(json!({"op":"shutdown"}), &[], None)?;
-        self.wait_exit()
+        Ok(())
     }
 
     fn abort(&mut self) {
