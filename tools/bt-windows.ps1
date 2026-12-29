@@ -59,6 +59,9 @@ try {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
+            if (@($report -ceq "Tracker wait $kind passed").Count -ne 1) {
+                throw 'Incomplete tracker wait trial'
+            }
             if (@($report -ceq "Policy lab $kind upload-pause passed").Count -ne 1) {
                 throw 'Incomplete upload pause trial'
             }
@@ -90,6 +93,7 @@ try {
     Assert-DisconnectedGuest
     'Privacy lab passed 120 seconds of silence and 3 concurrent transfers'
     'Read-only lab passed 16 seed trials'
+    'Tracker wait passed 3 empty-list trials'
     'Policy lab passed 15 upload, PEX and private tracker trials'
     'Discovery lab passed 28 tracker, DHT, privacy and transport trials'
     'BT-02 lab passed 7 delayed selections after restart'

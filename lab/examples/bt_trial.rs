@@ -31,6 +31,7 @@ fn trial() -> Result<(), Error> {
     let mut rate = None;
     let seed_mode = mode.clone();
     let mut seeding = Seed::Off;
+    let pause_wait = mode.as_deref().and_then(|p| p.to_str()) == Some("--wait-pause");
     let mut pause_upload = mode.as_deref().and_then(|p| p.to_str()) == Some("--upload-pause");
     let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
         Some(
@@ -71,7 +72,7 @@ fn trial() -> Result<(), Error> {
             rate = std::num::NonZeroU64::new(65536);
             Discovery::Tracker(0)
         }
-        Some("--tracker") => Discovery::Tracker(0),
+        Some("--tracker" | "--wait-pause") => Discovery::Tracker(0),
         Some("--tiers") => Discovery::TrackerTiers,
         Some("--fallback") => Discovery::DhtWithTracker(0),
         Some("--dht") => Discovery::Public {
@@ -239,6 +240,19 @@ fn trial() -> Result<(), Error> {
         };
         File::create_new(if expanded { "expanded" } else { "selected" })
             .map_err(|_| Error::Storage)?;
+        if pause_wait {
+            session.run(1)?;
+            session.pause()?;
+            std::thread::sleep(Duration::from_millis(1200));
+            let idle = session.sample()?;
+            assert!(matches!(idle.state, State::Paused));
+            assert_eq!(idle.peers, 0);
+            assert_eq!(idle.verified_selected, 0);
+            assert!(matches!(session.run(0), Err(Error::Blocked)));
+            println!("paused");
+        }
+        let started = Instant::now();
+        let mut stalled = false;
         session.run(1)?;
         assert!(matches!(
             session.select_paused(choose(all.clone())),
@@ -253,6 +267,12 @@ fn trial() -> Result<(), Error> {
                 || Instant::now() >= deadline
             {
                 return Err(Error::Unconfirmed);
+            }
+            if matches!(progress.state, State::Stalled(Stall::NoCandidates)) && !stalled {
+                assert_eq!(progress.peers, 0);
+                assert_eq!(progress.verified_selected, 0);
+                println!("no-candidates {}", started.elapsed().as_millis());
+                stalled = true;
             }
             if pause_upload && std::path::Path::new("pause-upload").exists() {
                 assert_eq!(progress.verified_selected, 1 << 18);

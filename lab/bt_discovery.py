@@ -265,8 +265,10 @@ class Discovery:
         try:
             peers, delay = self.announce(self.active, "", downloaded)
         except (OSError, ValueError):
+            if not self.private_pair:
+                raise
             return True
-        self.refresh = monotonic()+delay
+        self.refresh = monotonic()+delay if self.private_pair or not peers else None
         self.candidates = list(dict.fromkeys(peers))
         return False
 
@@ -279,7 +281,7 @@ class Discovery:
             self.active = None
         check(self.targets, "private trackers exhausted")
 
-    def start(self, downloaded=0):
+    def start(self, downloaded=0, *, wait_empty=False):
         guard()
         check(self.active is None, "unfinished announce")
         self.candidates.clear()
@@ -299,7 +301,7 @@ class Discovery:
                     self.targets.pop(0)
                 continue
             self.active = target
-            if self.private_pair:
+            if self.private_pair or (wait_empty and type(self.route) is int and not peers):
                 self.refresh = monotonic()+delay
                 if not peers:
                     return None

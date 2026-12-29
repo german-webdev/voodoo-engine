@@ -64,6 +64,14 @@ The [discovery worker](../lab/bt_discovery.py) accepts only fixed numeric loopba
 
 The empty interface list prevented uTP progress for 60 seconds. With an explicit interface this binding also opened a TCP listener despite disabled incoming protocols. Permit exactly the fixed loopback port for these public uTP tests and require an independent unsolicited handshake to close without a reply. This does not demonstrate a listener-free uTP configuration. Private inputs are TCP only. The first mid-transfer loss also stalled for 60 seconds before the explicit fallback was added. Keep both failures in the record.
 
+## Waiting for a tracker peer
+
+A successful empty public tracker response previously failed the Rust run immediately. For TCP downloads with one explicit tracker, hold the native handle paused and poll the same authority on a sample after its advertised interval. An empty refresh updates the deadline without resetting the original clock. A failed refresh fails closed. On the first nonempty list resume the handle and connect to a validated candidate. Pause cancels the wait and stops the announce cycle without waiting for a second native pause alert. Resolution, read-only seeding, PEX and private failover retain their own policies.
+
+The lab worker protocol now requires a boolean `no_candidates` in every transfer sample. The Rust owner rejects contradictory reports of peers, completion or a paused owner. A continuous wait of at least 30 seconds yields `State::Stalled(Stall::NoCandidates)`. The [tracker witness](../lab/bt_policy.py) returns an empty compact list, an empty expanded list and finally a single peer. Check the exact announce order, minimum intervals, referral before acceptance, observed endpoints, disk recheck and payload on every format. For v1 require the first stall report between 30 and 31 seconds from starting the run. For v2 pause through the first interval and reject a stale epoch before restarting. Hybrid exercises the short uninterrupted path.
+
+This covers the initial empty list in BT-08. It does not cover loss of a live peer, disk pressure, queue handoff or PERF-07.
+
 ## Transfer policy
 
 The [policy supervisor](../lab/bt_policy.py) runs five independent cases for each of v1, v2 and hybrid. Only local metainfo and loopback TCP are used. Every trial checks the exact endpoint set, wire messages, final bytes and a fresh disk recheck. Keep these observations separate from complete BT-05 and BT-10 acceptance.
