@@ -49,13 +49,18 @@ def admit():
     return admitted
 
 
+def windows_pin(name):
+    return {"__init__.cp313-win_amd64.pyd": "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7",
+            "libtorrent.pyd": "41af8a1b7ae612d1ba04fd3ac8be57371e9f68e996d9991a41792e235ee10faf"}.get(name)
+
+
 def binding(module=None):
     guard()
     pins = {(3, 10): "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87",
             (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
-    if sys.platform == "win32":
-        pins = {(3, 13): "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7"}
     path = Path(module if module is not None else sys.argv[1])
+    if sys.platform == "win32":
+        pins = {(3, 13): windows_pin(path.name)}
     check(sha256(path.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]), "module")
     spec = spec_from_file_location("libtorrent", path)
     lt = module_from_spec(spec)
@@ -79,20 +84,20 @@ def pause_and_flush(lt, session, handle, uploading=False):
     handle.pause()
     wait_alert(session, lt.torrent_paused_alert, "pause timeout")
     status = handle.status()
-    check(status.paused and not status.errc.value(), "pause failed")
+    check(status.flags & lt.torrent_flags.paused and not status.errc.value(), "pause failed")
     session.pop_alerts()
     handle.flush_cache()
     wait_alert(session, lt.cache_flushed_alert, "flush timeout")
     status = handle.status()
-    check(status.paused and not status.errc.value() and (uploading or not status.total_payload_upload),
+    check(status.flags & lt.torrent_flags.paused and not status.errc.value() and (uploading or not status.total_payload_upload),
           "flush failed")
     return status.total_payload_upload
 
 
-def finished(status, progress, layout, indices, wanted):
+def finished(lt, status, progress, layout, indices, wanted):
     # On a restart is_finished can describe a previously complete selection.
     # Do not let a paused or checking snapshot complete the new run.
-    return (not status.paused and status.state not in
+    return (not (status.flags & lt.torrent_flags.paused) and status.state not in
             (status.checking_files, status.checking_resume_data) and status.is_finished and
             all(progress[indices[i]] == layout.files[i].size for i in wanted))
 
@@ -262,7 +267,7 @@ def serve(admitted):
                     source.uploaded = max(source.uploaded, baseline+status.total_payload_upload)
                 progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 observed = msg["files"]
-                done = running and finished(status, progress, layout, indices, wanted)
+                done = running and finished(lt, status, progress, layout, indices, wanted)
                 if running and not done:
                     cutoff = uploading and status.num_pieces == last
                     switch = source.refresh_failed(status.total_wanted_done)

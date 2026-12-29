@@ -21,13 +21,14 @@ from verify import bencode
 class Synchronization(unittest.TestCase):
     def test_checking_is_not_completion(self):
         layout = SimpleNamespace(files=[SimpleNamespace(size=17)])
-        status = SimpleNamespace(paused=False, state=3, checking_files=1,
+        lt = SimpleNamespace(torrent_flags=SimpleNamespace(paused=4))
+        status = SimpleNamespace(flags=0, state=3, checking_files=1,
                                  checking_resume_data=2, is_finished=True)
         for state, paused, size, expected in ((1, False, 17, False), (2, False, 17, False),
                                               (3, True, 17, False), (3, False, 16, False),
                                               (3, False, 17, True)):
-            status.state, status.paused = state, paused
-            self.assertEqual(finished(status, [size], layout, [0], [0]), expected)
+            status.state, status.flags = state, 1 | (4 if paused else 0)
+            self.assertEqual(finished(lt, status, [size], layout, [0], [0]), expected)
 
     def test_pause_and_disk_barrier(self):
         class Paused:
@@ -36,10 +37,11 @@ class Synchronization(unittest.TestCase):
         class Flushed:
             pass
 
-        lt = SimpleNamespace(torrent_paused_alert=Paused, cache_flushed_alert=Flushed)
+        lt = SimpleNamespace(torrent_paused_alert=Paused, cache_flushed_alert=Flushed,
+                             torrent_flags=SimpleNamespace(paused=4))
         session, handle = Mock(), Mock()
         handle.status.return_value = SimpleNamespace(
-            paused=True, errc=SimpleNamespace(value=lambda: 0), total_payload_upload=0)
+            flags=5, errc=SimpleNamespace(value=lambda: 0), total_payload_upload=0)
         session.pop_alerts.side_effect = [[Paused()], [Paused()], [Flushed()], [Flushed()]]
         pause_and_flush(lt, session, handle)
         handle.pause.assert_called_once_with()

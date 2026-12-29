@@ -128,6 +128,9 @@ def trial(cmd, inputs, kind, mode):
         received = [count for count, _ in received]
         sent = P+sum(received)*B
         pause, extra = [], []
+        if mode == "pause-stop":
+            require(len(received) == 1 and received[0] >= 3, "stop while paused")
+            pause = ["paused", str(sent)]
         if restart:
             require(received and received[0] >= 3, "missing first segment")
             if mode == "pause-change":
@@ -141,7 +144,8 @@ def trial(cmd, inputs, kind, mode):
                 extra = [(b"stopped", carried), (b"started", carried)]
         reason = {"change": "changed", "edit": "changed", "manual": "manual", "ratio": "ratio",
                   "last": "ratio", "first": "time", "restart": "ratio", "resume-time": "time",
-                  "satisfied": "ratio", "time": "time", "pause-change": "changed"}[mode]
+                  "satisfied": "ratio", "time": "time", "pause-change": "changed",
+                  "pause-stop": "manual"}[mode]
         seconds = int(answer[-2])
         require(answer == ["admitted", sha256(raw).hexdigest(), "uploaded", str(P), "published",
                            *pause, "stopped", reason, str(sent), str(seconds), "staged"], "seed result")
@@ -156,7 +160,7 @@ def trial(cmd, inputs, kind, mode):
             require(sent == 3*P//2, "ratio limit")
         elif reason == "time":
             require(seconds == 2 and sent < 3*P//2, "time limit")
-        elif mode != "pause-change":
+        elif mode not in ("pause-change", "pause-stop"):
             require(sent == P+B, "seed stop")
         print("Read-only lab", kind, mode, "passed", flush=True)
 
@@ -165,5 +169,6 @@ def suite(cmd, inputs):
     for kind in ("v1", "v2", "hybrid"):
         trial(cmd, inputs, kind, "ratio")
         trial(cmd, inputs, kind, "restart")
-    for mode in ("pause-change", "satisfied", "resume-time", "first", "last", "manual", "time", "change", "edit"):
+    for mode in ("pause-stop", "pause-change", "satisfied", "resume-time",
+                 "first", "last", "manual", "time", "change", "edit"):
         trial(cmd, inputs, "hybrid", mode)

@@ -38,6 +38,7 @@ fn trial() -> Result<(), Error> {
             | "--seed-change"
             | "--seed-edit"
             | "--seed-restart"
+            | "--seed-pause-stop"
             | "--seed-pause-change"
             | "--seed-resume-time"
             | "--seed-satisfied"),
@@ -298,7 +299,7 @@ fn trial() -> Result<(), Error> {
         ));
         let mut restarting = matches!(
             which,
-            "--seed-restart" | "--seed-pause-change" | "--seed-resume-time"
+            "--seed-restart" | "--seed-pause-stop" | "--seed-pause-change" | "--seed-resume-time"
         );
         let deadline = Instant::now() + Duration::from_secs(24);
         loop {
@@ -333,7 +334,11 @@ fn trial() -> Result<(), Error> {
                 let after = session.sample()?;
                 assert_eq!(before.uploaded, after.uploaded);
                 assert_eq!(before.seed_seconds, after.seed_seconds);
-                session.seed_read_only(&published)?;
+                if which == "--seed-pause-stop" {
+                    session.stop_seed()?;
+                } else {
+                    session.seed_read_only(&published)?;
+                }
                 assert!(matches!(
                     session.seed_read_only(&published),
                     Err(Error::Blocked)
