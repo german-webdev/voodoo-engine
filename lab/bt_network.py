@@ -34,19 +34,26 @@ def audit(logs, allowed, ports):
             if call == "bind":
                 require("AF_NETLINK" in line or target(line)[0] in ("127.0.0.1", "::1"),
                         "unexpected bind address")
-                tcp = re.match(r'bind\(\d+<TCP:\[(\d+)\]>', line)
+                tcp = re.match(r'bind\((\d+)<TCP:\[(\d+|127\.0\.0\.1:19300)\]>', line)
                 if tcp and target(line) == ("127.0.0.1", 19300) and line.endswith("= 0"):
-                    bound.add(tcp[1])
+                    bound.add(tcp.groups())
                 continue
-            if utp and call == "listen":
-                tcp = re.match(r'listen\(\d+<TCP:\[(\d+)\]>', line)
-                require(tcp and tcp[1] in bound and line.endswith("= 0"), "unexpected listener")
-                listening.add(tcp[1])
-                continue
-            if utp and call in ("accept", "accept4"):
-                require("<TCP:[127.0.0.1:19300]>" in line, "unexpected listener")
-                if " = -1 EAGAIN " not in line:
-                    require("->127.0.0.1:" in line, "unexpected inbound")
+            if utp and call in ("listen", "accept", "accept4"):
+                # inet_diag can resolve a bound socket between bind and listen,
+                # or leave only its inode throughout the trace.
+                sock = re.match(r'\w+\((\d+)<TCP:\[(\d+|127\.0\.0\.1:19300)\]>', line)
+                require(sock, "unknown listener address")
+                fd, address = sock.groups()
+                matches = {b for b in bound if b[0] == fd and
+                           (address == b[1] or address == "127.0.0.1:19300")}
+                require(len(matches) == 1, "listener without exact bind")
+                if call == "listen":
+                    require(line.endswith("= 0") and not listening, "unexpected listen attempt")
+                    listening.update(matches)
+                elif " = -1 EAGAIN " not in line:
+                    require(matches == listening and re.search(
+                        r' = \d+<TCP:\[(?:\d+|127\.0\.0\.1:19300->127\.0\.0\.1:\d+)\]>', line),
+                        "unexpected inbound")
                     accepted += 1
                 continue
             if call in ("write", "writev") and re.match(r'\w+\(\d+<(?:/|pipe:|anon_inode:)', line):

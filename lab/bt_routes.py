@@ -2,6 +2,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from hashlib import sha1, sha256
+import os
 from pathlib import Path
 import socket
 from struct import pack, unpack
@@ -12,7 +13,7 @@ from bt_isolated import guard
 from bt_network import observe
 from bt_sources import tls_contexts
 from bt_utp import origin, relay
-from bt_verify import decode, expected, require
+from bt_verify import P, decode, expected, require
 from bt_wire import bencode
 
 
@@ -39,7 +40,7 @@ class Listener:
         return conn, peer
 
 
-def web(listener, done, host, topic, port, timeline, tls, expanded, probe=False):
+def web(listener, done, host, topic, port, timeline, tls, expanded, probe=False, repair=False):
     while not done.done():
         try:
             sock, _ = listener.accept()
@@ -78,6 +79,8 @@ def web(listener, done, host, topic, port, timeline, tls, expanded, probe=False)
                 reply[b"peers6"] = socket.inet_pton(socket.AF_INET6, host)+pack("!H", 19203)
             else:
                 reply[b"peers"] = socket.inet_aton(host)+pack("!H", 19203)
+            if repair:
+                reply[b"peers"] += socket.inet_aton(host)+pack("!H", 19204)
             body = bencode(reply)
             sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body)
 
@@ -143,8 +146,10 @@ def node(sock, done, topic, port, timeline, token):
 def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.0.0.1",
           private=False, magnet=False, token=b"verified"):
     guard()
-    name = "ve-set-"+kind+("-private" if private else "-open")
-    files = expected(inputs, "ve-set")
+    resume = scenario == "recheck"
+    fixture = "ve-large.bin" if resume else "ve-set"
+    name = fixture+"-"+kind+("-private" if private else "-open")
+    files = expected(inputs, fixture)
     top = decode((inputs/(name+".torrent")).read_bytes())
     info = bencode(top[b"info"])
     topic = (sha256(info) if kind == "v2" else sha1(info)).digest()[:20]
@@ -175,6 +180,18 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
         (wd/"input").write_bytes(raw)
         output = wd/"payload"
         output.mkdir()
+        if resume:
+            payload = output/fixture
+            payload.write_bytes(files[fixture.encode()][:8 << 20])
+            stamp = payload.stat()
+            with payload.open("r+b") as f:
+                offset = 7*P+123
+                f.seek(offset)
+                changed = f.read(1)[0] ^ 1
+                f.seek(offset)
+                f.write(bytes([changed]))
+            os.utime(payload, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            require(payload.stat().st_mtime_ns == stamp.st_mtime_ns, "timestamp changed")
         done = Future()
         ports, events, timeline, requested, jobs = set(), [], [], set(), []
         allowed = {("TCP", "connect", host, 19203)}
@@ -204,7 +221,8 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
                 else:
                     tls = tls_contexts(inspector, wd, export=True)[0] if scheme == "https" else None
                     jobs.append(pool.submit(web, listen(19082), done, host, topic, 19082, timeline,
-                                            tls, scenario == "expanded", scenario in ("utp", "mixed", "loss")))
+                                            tls, scenario == "expanded", scenario in ("utp", "mixed", "loss"),
+                                            scenario == "repair"))
                     allowed.add(("TCP", "connect", host, 19082))
             if scenario in ("utp", "mixed", "loss"):
                 if scenario != "mixed":
@@ -214,8 +232,13 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
                 allowed.add(("UDP", "sendto", host, 19203))
                 jobs.append(pool.submit(relay, bind(stack, host, 19203, True), done,
                                         events, wd, scenario))
-            if scenario != "utp":
-                jobs.append(pool.submit(seed, listen(19203), done, top, files, events, wd, "", requested))
+            if scenario == "repair":
+                allowed.add(("TCP", "connect", host, 19204))
+                for port, fault in ((19203, "corrupt-peer"), (19204, "repair-peer")):
+                    jobs.append(pool.submit(seed, listen(port), done, top, files, events, wd, fault, requested))
+            elif scenario != "utp":
+                jobs.append(pool.submit(seed, listen(19203), done, top, files, events, wd,
+                                        "recheck" if resume else "", requested))
             answer = observe([*cmd, mode], wd, allowed, ports)
         finally:
             done.set_result(None)
@@ -231,19 +254,25 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
                 require(timeline == [(19082, b"started"), (19082, b"stopped")], "private stop")
             print("verified discovery", scenario, kind, "private stop", flush=True)
             return
+        if scenario == "repair":
+            require(events[0][0] == "corrupt" and events[1] == "duplicate" and
+                    ("repair", *events[0][1:]) in events, "missing clean retry")
         if scenario == "loss":
             require("loss" in events and "block" in events and events.index("loss") <
                     events.index("block"), "mid-transfer recovery")
-        require(answer == ["admitted", digest, "subset", sha256(files[b"b.bin"]).hexdigest(),
-                           "staged"], "discovery result")
-        require(expected(wd, "ve-set") == files, "payload")
+        subset = [] if resume else ["subset", sha256(files[b"b.bin"]).hexdigest()]
+        require(answer == ["admitted", digest, *subset, "staged"], "discovery result")
+        require(expected(wd, fixture) == files, "payload")
         if scenario in ("utp", "mixed", "loss"):
             require("syn" in events, "missing uTP handshake")
         if scenario == "utp":
             require("data" in events, "missing uTP data")
         else:
             require("block" in events, "missing TCP payload")
-            check_subset(top[b"info"], files, requested, False)
+            if resume:
+                require(requested == {7} | set(range((8 << 20)//P, (64 << 20)//P)), "piece reset")
+            else:
+                check_subset(top[b"info"], files, requested, False)
         require(("metadata" in events) == magnet, "source form")
         if dht:
             cold = [(19100, b"get_peers"), (19101, b"get_peers")]
@@ -257,7 +286,7 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
                 cycle = [(19100, b"get_peers")]+cycle
             if tiers:
                 cycle = [(19080, b"started"), (19081, b"started")]+cycle
-            expected_events = cycle*(2+magnet)
+            expected_events = cycle*(1 if resume else 2+magnet)
             if scheme == "udp":
                 expected_events.insert(2 if tiers else 0, (19082, b"expired"))
             require(timeline == expected_events, "tracker transcript")
@@ -283,3 +312,10 @@ def suite(cmd, inspector, inputs, seed, check_subset):
     run("v1", "utp")
     run("v1", "mixed")
     run("v1", "loss")
+    run("v1", "repair")
+    from bt_generate import generate
+    from verify import blocks
+    kinds = ("v1", "v2", "hybrid")
+    generate(inputs, "ve-large.bin", {"ve-large.bin": b"".join(blocks(64 << 20))}, kinds)
+    for kind in kinds:
+        run(kind, "recheck")

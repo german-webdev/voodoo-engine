@@ -161,6 +161,8 @@ def serve(admitted):
                         retry = now+1
                         fallback = False
                 if running and not done and not status.num_peers and time.monotonic() >= retry:
+                    if source.candidates:
+                        peer = source.candidates.pop(0)
                     handle.connect_peer(peer)
                     retry = time.monotonic()+1
                 session.pop_alerts()

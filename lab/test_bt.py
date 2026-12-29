@@ -34,7 +34,7 @@ class Corpus(unittest.TestCase):
                      socket.inet_aton(V4)+b"\x4b\x03"+socket.inet_aton("192.0.2.1")+b"\x4b\x03"):
             with self.assertRaises(ValueError):
                 peer_list({b"peers": peer}, V4)
-        self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), (V6, 19203))
+        self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
     def test_dht_cache_and_consent(self):
         from bt_discovery import Dht, Discovery, V4
@@ -64,6 +64,23 @@ class Corpus(unittest.TestCase):
                       "accept(5<TCP:[127.0.0.1:19300]>, NULL, NULL) = -1 EAGAIN (retry)"):
             with self.assertRaises(ValueError):
                 audit([[trace, extra, end]], expected, set())
+
+    def test_transport_listener(self):
+        from bt_network import audit
+        allowed = {("UDP", "sendto", "127.0.0.1", 19203)}
+        local = 'sin_port=htons(19300), sin_addr=inet_addr("127.0.0.1")'
+        for name in ("123", "127.0.0.1:19300"):
+            lines = [f"bind(9<TCP:[123]>, {{{local}}}, 16) = 0",
+                     f"listen(9<TCP:[{name}]>, 5) = 0",
+                     f"accept(9<TCP:[{name}]>, NULL, NULL) = 10<TCP:[456]>",
+                     'sendto(11<UDP:[789]>, ..., 20, 0, {'+local.replace("19300", "19203")+'}, 16) = 20',
+                     "+++ exited with 0 +++"]
+            audit([lines], allowed, set())
+            for i, old, new in ((0, "19300", "19301"), (1, "9<", "8<"), (2, name, "222")):
+                bad = lines.copy()
+                bad[i] = bad[i].replace(old, new)
+                with self.assertRaises(ValueError):
+                    audit([bad], allowed, set())
 
     def test_inventory(self):
         with tempfile.TemporaryDirectory() as work:

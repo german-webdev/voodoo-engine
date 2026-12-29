@@ -61,7 +61,7 @@ def compact(data, host):
         pair = data[start:start+width]
         check(pair[:-2] == socket.inet_pton(family(host), host), "foreign peer")
         peers.append(endpoint(host, int.from_bytes(pair[-2:], "big")))
-    return peers[0]
+    return peers
 
 
 def peer_list(reply, host):
@@ -73,7 +73,7 @@ def peer_list(reply, host):
     for item in values:
         check(type(item) is dict and item.get(b"ip") == host.encode(), "peer address")
         endpoint(host, item.get(b"port"))
-    return host, values[0][b"port"]
+    return [(host, item[b"port"]) for item in values]
 
 
 def http_announce(target, topic, client, event, left, downloaded):
@@ -187,7 +187,7 @@ class Dht:
                     values = reply[b"values"]
                     check(type(values) is list and 0 < len(values) <= 16 and
                           all(type(v) is bytes and len(v) == 6 for v in values), "DHT peers")
-                    peer = compact(b"".join(values), V4)
+                    peer = compact(b"".join(values), V4)[0]
                     token = reply.get(b"token")
                     if type(token) is bytes and 0 < len(token) <= 64:
                         self.query(sock, port, b"announce_peer",
@@ -210,6 +210,7 @@ class Discovery:
         self.route, self.topic, self.total = route, topic, total
         self.client = b"-VE0031-"+urandom(12)
         self.active = None
+        self.candidates = []
         fallback = type(route) is dict and list(route) == ["fallback"]
         self.dht = Dht() if route == "dht" or fallback else None
         if fallback:
@@ -233,6 +234,7 @@ class Discovery:
     def start(self, downloaded=0):
         guard()
         check(self.active is None, "unfinished announce")
+        self.candidates.clear()
         if self.route == "seed":
             return V4, 19200
         if self.dht:
@@ -243,14 +245,16 @@ class Discovery:
                     raise
         for target in self.targets:
             try:
-                peer = self.announce(target, "started", downloaded)
+                peers = self.announce(target, "started", downloaded)
             except (OSError, ValueError):
                 continue
             self.active = target
-            return peer
+            self.candidates = list(dict.fromkeys(peers))
+            return self.candidates.pop(0)
         raise ValueError("no approved tracker peer")
 
     def stop(self, downloaded=0):
+        self.candidates.clear()
         if self.active is not None:
             self.announce(self.active, "stopped", downloaded)
             self.active = None

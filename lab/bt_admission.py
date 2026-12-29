@@ -52,6 +52,7 @@ def frames(sock, events):
 def seed(listener, done, top, files, events, wd, fault, requested):
     meta = top[b"info"]
     info = bencode(meta)
+    peer_id = b"Y"*20 if fault == "corrupt-peer" else SEED
     topics = set()
     if b"pieces" in meta:
         topics.add(sha1(info).digest())
@@ -75,7 +76,7 @@ def seed(listener, done, top, files, events, wd, fault, requested):
             ext[5] = 16
             if len(topics) == 2:
                 ext[7] = hello[27] & 16
-            sock.sendall(HEADER + ext + hello[28:48] + SEED)
+            sock.sendall(HEADER + ext + hello[28:48] + peer_id)
             send(sock, b"\x05" + bits.to_bytes((count+7)//8, "big"))
             send(sock, b"\x14\0" + bencode({b"m": {b"ut_metadata": 3}, b"metadata_size": len(info)}))
             send(sock, b"\1")
@@ -128,10 +129,22 @@ def seed(listener, done, top, files, events, wd, fault, requested):
                     if "metadata" in events and top.get(b"piece layers"):
                         require("proof" in events, "payload before good proof")
                     index, start, n = unpack("!III", msg[1:])
+                    if fault == "recheck":
+                        requested.add(index)
                     offset = index*P+start
                     block = data[offset:offset+n]
                     require(0 < n <= 16384 and start+n <= P and len(block) == n, "block")
+                    if fault == "corrupt-peer" and not events:
+                        block = bytes([block[0] ^ 1])+block[1:]
+                        events.append(("corrupt", index, start))
+                        send(sock, b"\7" + msg[1:9] + block)
+                        events.append("duplicate")
+                    if fault == "corrupt-peer" and start+n == P:
+                        from time import sleep
+                        sleep(.05)
                     send(sock, b"\7" + msg[1:9] + block)
+                    if fault == "repair-peer":
+                        events.append(("repair", index, start))
                     events.append("block")
                 elif msg.startswith(b"\7"):
                     raise ValueError("unexpected upload")
