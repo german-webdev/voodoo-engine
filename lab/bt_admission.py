@@ -24,7 +24,7 @@ def check_subset(meta, files, requested, restart):
     require(requested <= allowed and (restart or requested == allowed), "subset pieces")
 
 
-def frames(sock, events):
+def frames(sock, events, reset_after="block"):
     # Read coalesced frames in a single call. A Windows peer can reset an
     # idle stream immediately on pause, discarding unread receive buffers.
     start = len(events)
@@ -36,7 +36,7 @@ def frames(sock, events):
             require(not pending, "partial frame at timeout")
             raise
         except ConnectionResetError:
-            if pending or sys.platform != "win32" or "block" not in events[start:]:
+            if pending or sys.platform != "win32" or reset_after not in events[start:]:
                 raise
             return
         if not chunk:
@@ -319,3 +319,5 @@ if __name__ == "__main__":
             build(inputs)
             inventory(inputs, full=False)
             routes(cmd, Path(sys.argv[3]).resolve(), inputs, seed, check_subset)
+            from bt_policy import suite as policy
+            policy(cmd, inputs, seed)

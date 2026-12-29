@@ -68,20 +68,22 @@ def peer_list(reply, host):
     check(type(reply) is dict and b"failure reason" not in reply, "announce error")
     values = reply.get(b"peers6" if host == V6 and b"peers6" in reply else b"peers")
     if type(values) is not list:
-        return compact(values, host)
-    check(0 < len(values) <= 16, "peer count")
+        return [] if values == b"" else compact(values, host)
+    check(len(values) <= 16, "peer count")
     for item in values:
         check(type(item) is dict and item.get(b"ip") == host.encode(), "peer address")
         endpoint(host, item.get(b"port"))
     return [(host, item[b"port"]) for item in values]
 
 
-def http_announce(target, topic, client, event, left, downloaded):
+def http_announce(target, topic, client, event, left, downloaded, uploaded=0):
     scheme, host, port = target
     label = host if host == V4 else "[::1]"
     path = ("/announce?info_hash=" + quote_from_bytes(topic, safe="") +
             "&peer_id=" + quote_from_bytes(client, safe="") +
-            f"&port=19300&compact=1&uploaded=0&left={left}&downloaded={downloaded}&event={event}")
+            f"&port=19300&compact=1&uploaded={uploaded}&left={left}&downloaded={downloaded}")
+    if event:
+        path += "&event="+event
     with ExitStack() as stack:
         sock = stack.enter_context(socket.socket(family(host)))
         sock.settimeout(1.5)
@@ -102,7 +104,11 @@ def http_announce(target, topic, client, event, left, downloaded):
         check(len(body) == size, "tracker truncation")
         reply = Reader(body).finish()
         check(type(reply) is dict and b"failure reason" not in reply, "tracker refusal")
-        return peer_list(reply, host) if event == "started" else None
+        if event == "stopped":
+            return None
+        delay = reply.get(b"interval")
+        check(type(delay) is int and 0 < delay <= 86400, "tracker interval")
+        return peer_list(reply, host), delay
 
 
 def udp_call(sock, connection, action, body):
@@ -125,10 +131,10 @@ def udp_call(sock, connection, action, body):
     raise ValueError("unmatched tracker response")
 
 
-def udp_announce(target, topic, client, event, left, downloaded):
+def udp_announce(target, topic, client, event, left, downloaded, uploaded=0):
     _, host, port = target
-    body = pack("!20s20sQQQII4siH", topic, client, downloaded, left, 0,
-                2 if event == "started" else 3, 0, client[-4:], -1, 19300)
+    body = pack("!20s20sQQQII4siH", topic, client, downloaded, left, uploaded,
+                {"started": 2, "stopped": 3, "": 0}[event], 0, client[-4:], -1, 19300)
     with socket.socket(family(host), socket.SOCK_DGRAM) as sock:
         sock.settimeout(1)
         sock.connect((host, port))
@@ -137,7 +143,11 @@ def udp_announce(target, topic, client, event, left, downloaded):
             cookie, = unpack("!Q", udp_call(sock, 0x41727101980, 0, b""))
             try:
                 reply = udp_call(sock, cookie, 1, body)
-                return compact(reply[12:], host) if event == "started" else None
+                if event == "stopped":
+                    return None
+                delay = int.from_bytes(reply[:4], "big")
+                check(0 < delay <= 86400, "UDP interval")
+                return (compact(reply[12:], host) if len(reply) > 12 else []), delay
             except (OSError, ValueError):
                 if attempt:
                     raise
@@ -211,6 +221,14 @@ class Discovery:
         self.client = b"-VE0031-"+urandom(12)
         self.active = None
         self.candidates = []
+        self.uploaded = 0
+        self.refresh = None
+        self.private_pair = type(route) is dict and list(route) == ["private"]
+        self.pex = type(route) is dict and list(route) == ["pex"]
+        self.exchanged = {}
+        if self.pex:
+            route = route["pex"]
+            check(type(route) is int, "PEX index")
         fallback = type(route) is dict and list(route) == ["fallback"]
         self.dht = Dht() if route == "dht" or fallback else None
         if fallback:
@@ -222,6 +240,13 @@ class Discovery:
             check(0 <= route < len(urls) and urls[route] in TRACKERS, "tracker consent")
             self.targets = [TRACKERS[urls[route]]]
             check(not fallback or self.targets[0][1] == V4, "DHT fallback family")
+        elif self.private_pair:
+            pair = route["private"]
+            check(type(pair) is list and len(pair) == 2 and
+                  all(type(i) is int and 0 <= i < len(urls) and urls[i] in TRACKERS for i in pair),
+                  "tracker pair")
+            self.targets = [TRACKERS[urls[i]] for i in pair]
+            check(self.targets[0][1:] != self.targets[1][1:], "same private endpoint")
         elif route == "tiers":
             check(0 < len(urls) <= 6 and all(url in TRACKERS for url in urls), "tiers")
             self.targets = [TRACKERS[url] for url in urls]
@@ -230,7 +255,29 @@ class Discovery:
 
     def announce(self, target, event, downloaded):
         send = udp_announce if target[0] == "udp" else http_announce
-        return send(target, self.topic, self.client, event, max(0, self.total-downloaded), downloaded)
+        return send(target, self.topic, self.client, event, max(0, self.total-downloaded),
+                    downloaded, self.uploaded)
+
+    def refresh_failed(self, downloaded):
+        """None before the interval, False on success (including an empty peer list)."""
+        if self.refresh is None or monotonic() < self.refresh:
+            return None
+        try:
+            peers, delay = self.announce(self.active, "", downloaded)
+        except (OSError, ValueError):
+            return True
+        self.refresh = monotonic()+delay
+        self.candidates = list(dict.fromkeys(peers))
+        return False
+
+    def retire_tracker(self, downloaded):
+        check(self.private_pair and self.active == self.targets[0], "no private tracker")
+        self.targets.pop(0)
+        try:
+            self.stop(downloaded)
+        except (OSError, ValueError):
+            self.active = None
+        check(self.targets, "private trackers exhausted")
 
     def start(self, downloaded=0):
         guard()
@@ -244,17 +291,31 @@ class Discovery:
             except (OSError, ValueError):
                 if not self.targets:
                     raise
-        for target in self.targets:
+        for target in self.targets.copy():
             try:
-                peers = self.announce(target, "started", downloaded)
+                peers, delay = self.announce(target, "started", downloaded)
             except (OSError, ValueError):
+                if self.private_pair:
+                    self.targets.pop(0)
                 continue
             self.active = target
+            if self.private_pair:
+                self.refresh = monotonic()+delay
+                if not peers:
+                    return None
+            check(peers, "empty tracker")
+            if self.pex:
+                from bt_exchange import exchange
+                origin = peers[0]
+                if origin not in self.exchanged:
+                    self.exchanged[origin] = exchange(self.topic, self.client, origin)
+                peers = self.exchanged[origin]
             self.candidates = list(dict.fromkeys(peers))
             return self.candidates.pop(0)
         raise ValueError("no approved tracker peer")
 
     def stop(self, downloaded=0):
+        self.refresh = None
         self.candidates.clear()
         if self.active is not None:
             self.announce(self.active, "stopped", downloaded)

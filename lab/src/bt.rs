@@ -49,6 +49,10 @@ pub enum Discovery {
     /// A single, explicitly approved synthetic seed in the isolated lab.
     LabSeed,
     Tracker(u32),
+    /// A public tracker and one bounded exchange with its peer.
+    TrackerWithPex(u32),
+    /// Explicit ordered private pair. The second is dormant until failure.
+    PrivatePair(u32, u32),
     /// Explicit approval of the source's full tier list, public metainfo only.
     TrackerTiers,
     /// Both DHT and this fallback tracker must have explicit consent.
@@ -72,7 +76,17 @@ impl Discovery {
             Self::TrackerTiers if privacy != Privacy::Public || trackers == 0 => {
                 Err(Error::Blocked)
             }
-            Self::Tracker(i) | Self::DhtWithTracker(i) if i >= trackers => Err(Error::Blocked),
+            Self::PrivatePair(i, j)
+                if privacy != Privacy::Private || i == j || i >= trackers || j >= trackers =>
+            {
+                Err(Error::Blocked)
+            }
+            Self::TrackerWithPex(_) if privacy != Privacy::Public => Err(Error::Blocked),
+            Self::Tracker(i) | Self::DhtWithTracker(i) | Self::TrackerWithPex(i)
+                if i >= trackers =>
+            {
+                Err(Error::Blocked)
+            }
             _ => Ok(self),
         }
     }
@@ -246,6 +260,21 @@ mod tests {
             Err(Error::PrivateConflict)
         );
         assert_eq!(public.authorize(Privacy::Unknown, 0), Ok(public));
+        let pair = Discovery::PrivatePair(0, 1);
+        let pex = Discovery::TrackerWithPex(0);
+        assert_eq!(pair.authorize(Privacy::Private, 2), Ok(pair));
+        assert_eq!(pex.authorize(Privacy::Public, 1), Ok(pex));
+        for (discovery, privacy, count) in [
+            (pair, Privacy::Unknown, 2),
+            (pair, Privacy::Public, 2),
+            (pair, Privacy::Private, 1),
+            (Discovery::PrivatePair(0, 0), Privacy::Private, 2),
+            (pex, Privacy::Unknown, 1),
+            (pex, Privacy::Private, 1),
+            (pex, Privacy::Public, 0),
+        ] {
+            assert_eq!(discovery.authorize(privacy, count), Err(Error::Blocked));
+        }
         assert!(matches!(Seed::default(), Seed::Off));
     }
 }

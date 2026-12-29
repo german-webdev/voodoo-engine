@@ -55,6 +55,9 @@ try {
         $env:VE_BT_GUEST = 'isolated'
         Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
         $report = Get-Content -LiteralPath .\admission.out
+        if (@($report -match '^Policy lab .* passed$').Count -ne 12) {
+            throw 'Incomplete policy trial'
+        }
         if (@($report -match '^verified discovery ').Count -ne 28) {
             throw 'Incomplete discovery trial'
         }
@@ -71,6 +74,7 @@ try {
             @($report -match ' refused$').Count -ne 17) { throw 'Incomplete trial' }
     }
     Assert-DisconnectedGuest
+    'Policy lab passed 12 upload, PEX and private tracker trials'
     'Discovery lab passed 28 tracker, DHT, privacy and transport trials'
     'BT-02 lab passed 7 delayed selections after restart'
     'BT-01 lab passed 40 local and 40 HTTPS inputs'

@@ -51,6 +51,8 @@ After BT-01 require seven [delayed selections](BITTORRENT-RUST.md#delayed-select
 
 After BT-02 require all 28 [discovery and transport trials](BITTORRENT-RUST.md#discovery-and-transport). Trace IPv6 socket attempts and kernel destinations as well as IPv4. Only the public uTP and mixed trials permit the fixed loopback listener. Match the inbound test connection against the kernel accept event. For the worker's additional ephemeral TCP socket pair, require a loopback listener, a matching socket attempt, a kernel connect and the reverse accept in the same process. Only this pair's exact ports qualify for internal traffic.
 
+Then require all 12 [transfer policy trials](BITTORRENT-RUST.md#transfer-policy). A private peer can receive a Windows reset when the owner retires the handle. Accept that termination only at a complete frame boundary after validating the extension handshake. Payload trials still require a served block before accepting a reset.
+
 ## Observations
 
 The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Windows 11 Enterprise Evaluation 26H2 build 26300.9457. Both used four virtual processors with 6 GiB and 8 GiB respectively and no network adapter. Retain the following failures when evaluating later attempts.

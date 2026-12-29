@@ -181,12 +181,19 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
     }
     let keys: &[&str] = match op {
         None => &[
-            "identity", "digest", "v1", "v2", "private", "files", "trackers",
+            "identity",
+            "digest",
+            "v1",
+            "v2",
+            "private",
+            "files",
+            "trackers",
+            "reservable",
         ],
         Some("sample") => {
             if !value["done"].is_boolean()
                 || value["verified"].as_u64().is_none()
-                || value["uploaded"] != 0
+                || value["uploaded"].as_u64().is_none()
                 || value["peers"]
                     .as_u64()
                     .is_none_or(|n| u32::try_from(n).is_err())
@@ -237,6 +244,8 @@ impl Drop for Worker {
 fn route(discovery: Discovery) -> Result<Value> {
     match discovery {
         Discovery::LabSeed => Ok(json!("seed")),
+        Discovery::TrackerWithPex(index) => Ok(json!({"pex":index})),
+        Discovery::PrivatePair(i, j) => Ok(json!({"private":[i,j]})),
         Discovery::Tracker(index) => Ok(json!(index)),
         Discovery::TrackerTiers => Ok(json!("tiers")),
         Discovery::DhtWithTracker(index) => Ok(json!({"fallback": index})),
@@ -249,6 +258,7 @@ fn route(discovery: Discovery) -> Result<Value> {
 }
 
 struct Pending {
+    reservable: bool,
     resolved_by: Option<Discovery>,
     manifest: Manifest,
     digest: [u8; 32],
@@ -350,8 +360,10 @@ impl Rasterbar {
         if cancel.is_none() && digest != <[u8; 32]>::from(Sha256::digest(raw)) {
             return Err(Error::Unconfirmed);
         }
+        let reservable = report["reservable"].as_bool().ok_or(Error::Unconfirmed)?;
         let manifest = manifest(report)?;
         self.pending.replace(Some(Pending {
+            reservable,
             resolved_by,
             manifest: manifest.clone(),
             digest,
@@ -391,6 +403,9 @@ impl BtBackend for Rasterbar {
                 "process-owner".into(),
                 "lab-trackers".into(),
                 "lab-dht".into(),
+                "lab-pex".into(),
+                "private-tracker-pair".into(),
+                "bounded-tcp-upload".into(),
             ],
             magnets: formats.clone(),
             metainfo: formats,
@@ -420,7 +435,10 @@ impl BtBackend for Rasterbar {
         if route(discovery).is_err()
             || matches!(
                 discovery,
-                Discovery::TrackerTiers | Discovery::DhtWithTracker(_)
+                Discovery::TrackerTiers
+                    | Discovery::DhtWithTracker(_)
+                    | Discovery::PrivatePair(_, _)
+                    | Discovery::TrackerWithPex(_)
             )
         {
             self.discard()?;
@@ -446,9 +464,18 @@ impl BtBackend for Rasterbar {
         policy
             .discovery
             .authorize(privacy, u32::try_from(count).map_err(|_| Error::Invalid)?)?;
-        if (manifest.private && policy.transport != Transport::Tcp)
+        let rate = policy.upload_bytes_per_second.map(|r| r.get());
+        if ((manifest.private || matches!(policy.discovery, Discovery::TrackerWithPex(_)))
+            && policy.transport != Transport::Tcp)
             || !matches!(policy.seed, Seed::Off)
-            || policy.upload_bytes_per_second.is_some()
+            || rate.is_some_and(|n| {
+                !(16_384..=1_048_576).contains(&n)
+                    || policy.transport != Transport::Tcp
+                    || manifest.private
+                    || !matches!(policy.discovery, Discovery::Tracker(_))
+                    || manifest.files.len() != 1
+                    || grant.resume.is_some()
+            })
         {
             return Err(Error::Unsupported);
         }
@@ -476,11 +503,23 @@ impl BtBackend for Rasterbar {
         {
             return Err(Error::Blocked);
         }
+        if rate.is_some() && !slot.as_ref().is_some_and(|p| p.reservable) {
+            return Err(Error::Unsupported);
+        }
         let lock = claim(grant.staging_root, manifest)?;
+        if rate.is_some() {
+            let path = manifest.files[0]
+                .components
+                .iter()
+                .fold(grant.staging_root.to_owned(), |path, part| path.join(part));
+            if path.try_exists().map_err(|_| Error::Storage)? {
+                return Err(Error::Unsupported);
+            }
+        }
         let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
         pending.worker.call(
-            json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport}),
+            json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport,"rate":rate}),
             &[],
             None,
         )?;
@@ -495,6 +534,7 @@ impl BtBackend for Rasterbar {
             epoch: grant.epoch,
             manifest: pending.manifest,
             selection,
+            can_upload: rate.is_some(),
             total,
             running: false,
         }))
@@ -653,6 +693,7 @@ struct Active {
     manifest: Manifest,
     selection: Selection,
     total: u64,
+    can_upload: bool,
     running: bool,
 }
 
@@ -699,7 +740,8 @@ impl Session for Active {
             None,
         )?;
         let verified_selected = report["verified"].as_u64().ok_or(Error::Unconfirmed)?;
-        if verified_selected > self.total || report["uploaded"] != 0 {
+        let uploaded = report["uploaded"].as_u64().ok_or(Error::Unconfirmed)?;
+        if verified_selected > self.total || (!self.can_upload && uploaded != 0) {
             return Err(Error::Unconfirmed);
         }
         let state = if !self.running {
@@ -712,7 +754,7 @@ impl Session for Active {
         Ok(Sample {
             state,
             verified_selected,
-            uploaded: 0,
+            uploaded,
             seed_seconds: 0,
             peers: parse(report["peers"].clone(), serde_json::from_value)?,
         })

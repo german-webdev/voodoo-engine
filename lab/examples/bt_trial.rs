@@ -25,7 +25,14 @@ fn trial() -> Result<(), Error> {
     );
     let mut mode = args.next();
     let mut transport = Transport::Tcp;
+    let mut rate = None;
     let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
+        Some("--pex") => Discovery::TrackerWithPex(0),
+        Some("--private-pair") => Discovery::PrivatePair(0, 1),
+        Some("--upload") => {
+            rate = std::num::NonZeroU64::new(65536);
+            Discovery::Tracker(0)
+        }
         Some("--tracker") => Discovery::Tracker(0),
         Some("--tiers") => Discovery::TrackerTiers,
         Some("--fallback") => Discovery::DhtWithTracker(0),
@@ -119,7 +126,7 @@ fn trial() -> Result<(), Error> {
         discovery,
         transport,
         seed: Seed::Off,
-        upload_bytes_per_second: None,
+        upload_bytes_per_second: rate,
     };
     let mut session = backend.prepare(
         &manifest,
@@ -183,7 +190,7 @@ fn trial() -> Result<(), Error> {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let progress = session.sample()?;
-            if progress.uploaded != 0
+            if (rate.is_none() && progress.uploaded != 0)
                 || progress.verified_selected > wanted
                 || Instant::now() >= deadline
             {
@@ -194,8 +201,17 @@ fn trial() -> Result<(), Error> {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if rate.is_some() {
+            // Let the independent peer challenge a fully verified, still running owner.
+            File::create_new("verified").map_err(|_| Error::Storage)?;
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(matches!(session.sample()?.state, State::Verified));
+        }
         session.pause()?;
         assert!(session.checkpoint()?.is_none());
+        if rate.is_some() {
+            println!("uploaded {}", session.sample()?.uploaded);
+        }
         if !expanded {
             let path = manifest.files[1]
                 .components
