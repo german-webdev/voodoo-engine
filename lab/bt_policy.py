@@ -292,9 +292,10 @@ def wait_trial(cmd, inputs, seed, name, data, kind):
         if pause:
             expected.append("paused")
         if kind == "v1":
-            require(len(answer) == 5 and answer[2] == "no-candidates" and
+            require(len(answer) == 6 and answer[2] == "no-candidates" and
                     30000 <= int(answer[3]) < 31000, "missing or late stall")
-            expected += answer[2:4]
+            # This fresh fixture has no verified bytes before the first referral.
+            expected += ["no-candidates", answer[3], "0"]
         require(answer == [*expected, "staged"] and "block" in blocks_seen and
                 (wd/"payload"/name).read_bytes() == data, "waiting result")
         print("Tracker wait", kind, "passed", flush=True)

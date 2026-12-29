@@ -270,8 +270,11 @@ fn trial() -> Result<(), Error> {
             }
             if matches!(progress.state, State::Stalled(Stall::NoCandidates)) && !stalled {
                 assert_eq!(progress.peers, 0);
-                assert_eq!(progress.verified_selected, 0);
-                println!("no-candidates {}", started.elapsed().as_millis());
+                println!(
+                    "no-candidates {} {}",
+                    started.elapsed().as_millis(),
+                    progress.verified_selected
+                );
                 stalled = true;
             }
             if pause_upload && std::path::Path::new("pause-upload").exists() {
