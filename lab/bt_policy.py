@@ -17,8 +17,9 @@ from bt_wire import EXT, HEADER, HOST, SEED, bencode, compact, send, take
 from verify import blocks
 
 
-def tracker(listener, done, topic, port, peer, events, empty=False):
+def tracker(listener, done, topic, port, peer, events, empty=False, *, defer=0):
     refreshes = 0
+    earliest = 0
     while not done.done():
         try:
             sock, _ = listener.accept()
@@ -46,8 +47,24 @@ def tracker(listener, done, topic, port, peer, events, empty=False):
                     continue
                 if refreshes == 2:
                     peers = []
-            body = bencode({b"interval": 1 if port == 19080 else 60, b"peers": peers})
-            if port == 19082 and peer == 19204 and event == b"started":
+            interval = 1 if port == 19080 else 60
+            if defer:
+                if event == b"started":
+                    require(monotonic() >= earliest, "early restart")
+                    refreshes = 0
+                    peers, interval = b"", 1
+                elif event == b"refresh":
+                    require(monotonic() >= earliest, "early refresh")
+                    refreshes += 1
+                    if refreshes == 1:
+                        peers, interval = [], defer
+                    else:
+                        events.append("peer supplied")
+                else:
+                    require(event == b"stopped", "unexpected event")
+                earliest = monotonic()+(1 if event == b"stopped" else interval)
+            body = bencode({b"interval": interval, b"peers": peers})
+            if not defer and port == 19082 and peer == 19204 and event == b"started":
                 events.append("P2 referral")
             sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body)
 
@@ -241,12 +258,58 @@ def trial(cmd, inputs, seed, name, data, kind, scenario):
         print("Policy lab", kind, scenario, "passed", flush=True)
 
 
+def wait_trial(cmd, inputs, seed, name, data, kind):
+    guard()
+    top = decode((inputs/(name+"-"+kind+"-open.torrent")).read_bytes())
+    info = bencode(top[b"info"])
+    topic = (sha256(info) if kind == "v2" else sha1(info)).digest()[:20]
+    url = f"http://{HOST}:19082/announce".encode()
+    top[b"announce-list"] = [[url]]
+    top[b"announce"] = url
+    raw = bencode(top)
+    pause = kind == "v2"
+    delay = 31 if kind == "v1" else 1
+    with tempfile.TemporaryDirectory() as work, ExitStack() as stack, ThreadPoolExecutor(2) as pool:
+        wd = Path(work)
+        (wd/"input").write_bytes(raw)
+        (wd/"payload").mkdir()
+        done, ports, events, blocks_seen = Future(), set(), [], []
+        allowed = {("TCP", "connect", HOST, p) for p in (19082, 19204)}
+        origin = Listener(bind(stack, HOST, 19082), ports, HOST)
+        peer = SecondPeer(bind(stack, HOST, 19204), ports, events)
+        jobs = [pool.submit(tracker, origin, done, topic, 19082, 19204, events, defer=delay),
+                pool.submit(seed, peer, done, top, {name.encode(): data}, blocks_seen, wd, None, set())]
+        try:
+            answer = observe([*cmd, "--wait-pause" if pause else "--tracker"], wd, allowed, ports, 50)
+        finally:
+            done.set_result(True)
+            for job in jobs:
+                job.result()
+        started, refresh, stopped = [(19082, e, 0) for e in (b"started", b"refresh", b"stopped")]
+        require(events == ([started, stopped] if pause else []) +
+                [started, refresh, refresh, "peer supplied", "P2 accepted", stopped], "waiting transcript")
+        expected = ["admitted", sha256(raw).hexdigest()]
+        if pause:
+            expected.append("paused")
+        if kind == "v1":
+            require(len(answer) == 6 and answer[2] == "no-candidates" and
+                    30000 <= int(answer[3]) < 31000, "missing or late stall")
+            # This fresh fixture has no verified bytes before the first referral.
+            expected += ["no-candidates", answer[3], "0"]
+        require(answer == [*expected, "staged"] and "block" in blocks_seen and
+                (wd/"payload"/name).read_bytes() == data, "waiting result")
+        print("Tracker wait", kind, "passed", flush=True)
+
+
 def suite(cmd, inputs, seed, *cases):
     guard()
     name = "ve-policy.bin"
     data = b"".join(blocks(3*P))
     kinds = ("v1", "v2", "hybrid")
     generate(inputs, name, {name: data}, kinds)
-    for scenario in cases or ("upload", "upload-pause", "pex", "private-pair", "private-trap"):
+    for scenario in cases or ("upload", "upload-pause", "pex", "private-pair", "private-trap", "wait"):
         for kind in kinds:
-            trial(cmd, inputs, seed, name, data, kind, scenario)
+            if scenario == "wait":
+                wait_trial(cmd, inputs, seed, name, data, kind)
+            else:
+                trial(cmd, inputs, seed, name, data, kind, scenario)

@@ -226,6 +226,7 @@ def serve(admitted):
 
     peer = None
     resume_upload = False
+    waiting = None
     running = False
     retry = 0
     wanted = []
@@ -276,9 +277,14 @@ def serve(admitted):
                 if resume_upload:
                     restore_upload()
                     resume_upload = False
-                peer = source.start(handle.status().total_wanted_done)
-                handle.resume()
-                connect(peer)
+                wait_empty = type(route) is int and not layout.private and transport == "tcp"
+                peer = source.start(handle.status().total_wanted_done, wait_empty=wait_empty)
+                if wait_empty and peer is None:
+                    # Do not let a previous selection's native peer list bypass the wait.
+                    waiting = time.monotonic()
+                else:
+                    handle.resume()
+                    connect(peer)
                 last_payload = handle.status().total_payload_download
                 last_change = time.monotonic()
                 running = True
@@ -294,7 +300,17 @@ def serve(admitted):
                 progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 observed = msg["files"]
                 done = running and finished(lt, status, progress, layout, indices, wanted)
-                if running and not done:
+                if waiting is not None:
+                    check(running and status.flags & lt.torrent_flags.paused and not status.num_peers,
+                          "unexpected transfer while waiting")
+                    source.refresh_failed(status.total_wanted_done)
+                    if source.candidates:
+                        peer = source.candidates.pop(0)
+                        waiting = None
+                        handle.resume()
+                        connect(peer)
+                        retry = time.monotonic()+1
+                elif running and not done:
                     cutoff = uploading and status.num_pieces == last
                     switch = source.refresh_failed(status.total_wanted_done)
                     if switch is False:
@@ -316,18 +332,26 @@ def serve(admitted):
                         connect(peer)
                         retry = now+1
                         fallback = False
-                if running and not done and not status.num_peers and time.monotonic() >= retry:
+                if running and not done and waiting is None and not status.num_peers and time.monotonic() >= retry:
                     if source.candidates:
                         peer = source.candidates.pop(0)
                     connect(peer)
                     retry = time.monotonic()+1
                 session.pop_alerts()
                 reply(verified=sum(progress[indices[i]] for i in observed),
-                      peers=status.num_peers, uploaded=source.uploaded, done=done)
+                      peers=status.num_peers, uploaded=source.uploaded, done=done,
+                      no_candidates=waiting is not None and time.monotonic()-waiting >= 30)
                 continue
             elif op == "pause":
                 check(running, "not running")
-                pause()
+                if waiting is None:
+                    pause()
+                else:
+                    # No resume was issued. An already paused handle emits no new pause alert.
+                    status = handle.status()
+                    check(status.flags & lt.torrent_flags.paused and not status.num_peers and
+                          not status.errc.value(), "waiting pause")
+                    waiting = None
                 downloaded = handle.status().total_wanted_done
                 resume_upload = uploading
                 if source.private_pair or uploading:

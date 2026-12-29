@@ -36,6 +36,34 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_single_tracker_empty_refresh(self):
+        from bt_discovery import Discovery, V4
+        tiers = ((b"http://127.0.0.1:19082/announce",),)
+        with patch("bt_discovery.guard"), patch("bt_discovery.monotonic", return_value=10) as clock:
+            source = Discovery(0, bytes(20), tiers, 42)
+            source.announce = Mock(return_value=([], 5))
+            with self.assertRaisesRegex(ValueError, "empty tracker"):
+                source.start()
+            source.stop()
+            self.assertIsNone(source.start(wait_empty=True))
+            self.assertIsNone(source.refresh_failed(0))
+            self.assertEqual(source.announce.call_count, 3)
+            clock.return_value = 15
+            source.announce.side_effect = ValueError("tracker refusal")
+            with self.assertRaisesRegex(ValueError, "tracker refusal"):
+                source.refresh_failed(0)
+            source.announce.side_effect = None
+            source.stop()
+            self.assertIsNone(source.start(wait_empty=True))
+            source.announce.return_value = ([(V4, 19204)], 1)
+            clock.return_value = 20
+            self.assertFalse(source.refresh_failed(0))
+            self.assertEqual(source.candidates, [(V4, 19204)])
+            clock.return_value = 60
+            self.assertIsNone(source.refresh_failed(0))
+            source.stop()
+            self.assertFalse(source.candidates)
+
     def test_early_connection_fails_before_handshake(self):
         from bt_policy import hello
         listener, conn = Mock(), MagicMock()

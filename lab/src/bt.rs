@@ -169,10 +169,14 @@ pub enum State {
     Running,
     Paused,
     Checking,
-    Stalled,
+    Stalled(Stall),
     Verified,
     Seeding,
     SeedStopped(Stop),
+}
+
+pub enum Stall {
+    NoCandidates,
 }
 
 pub enum Stop {
