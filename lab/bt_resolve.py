@@ -1,0 +1,104 @@
+"""Metadata-only resolver for the isolated, explicitly approved TCP seed."""
+import socket
+from struct import pack, unpack
+from time import monotonic
+
+from bt_isolated import guard
+from bt_strict import BLOCK, LIMITS, Reader, blank, check, inspect, match_info, topics, verify_layer
+from bt_wire import HEADER, send
+from verify import bencode
+
+PEER = ("127.0.0.1", 19200)
+
+
+def exchange(sock, requested, deadline, cancelled):
+    def receive(size):
+        data = bytearray()
+        while len(data) < size:
+            if cancelled():
+                raise InterruptedError
+            remaining = deadline - monotonic()
+            check(remaining > 0, "metadata timeout")
+            sock.settimeout(min(.2, remaining))
+            try:
+                chunk = sock.recv(size-len(data))
+            except TimeoutError:
+                continue
+            check(chunk, "peer closed")
+            data.extend(chunk)
+        return bytes(data)
+
+    def message(prefix):
+        for _ in range(8):
+            size, = unpack("!I", receive(4))
+            check(0 < size <= 32768, "frame size")
+            frame = receive(size)
+            if frame.startswith(prefix):
+                return frame[len(prefix):]
+            check(frame[:1] == b"\x05" or frame == b"\1", "unexpected peer message")
+        raise ValueError("too many frames")
+
+    topic = (requested.get(b"btih") or requested[b"btmh"])[:20]
+    sock.sendall(HEADER + b"\0\0\0\0\0\x10\0\0" + topic + b"-VE0031-" + b"M"*12)
+    hello = receive(68)
+    check(hello[:20] == HEADER and hello[25] & 16 and hello[28:48] == topic, "handshake")
+    send(sock, b"\x14\0" + bencode({b"m": {b"ut_metadata": 7}}))
+    ext = Reader(message(b"\x14\0")).finish()
+    check(type(ext) is dict and type(ext.get(b"m")) is dict, "extensions")
+    channel = ext[b"m"].get(b"ut_metadata")
+    size = ext.get(b"metadata_size")
+    check(type(channel) is int and 0 < channel < 256 and type(size) is int
+          and 0 < size <= LIMITS.metadata_bytes, "metadata offer")
+    parts = bytearray()
+    for i, start in enumerate(range(0, size, BLOCK)):
+        send(sock, bytes([20, channel]) + bencode({b"msg_type": 0, b"piece": i}))
+        reader = Reader(message(b"\x14\7"))
+        check(reader.read() == {b"msg_type": 1, b"piece": i, b"total_size": size},
+              "metadata reply")
+        part = reader.raw[reader.pos:]
+        check(len(part) == min(BLOCK, size-start), "metadata block length")
+        parts.extend(part)
+    layout = match_info(bytes(parts), requested)
+    check(not layout.private, "private source requires tracker authorization")
+    layers = {}
+    needed = layout.required()
+    check(size + sum(32*n+48 for n in needed.values()) <= LIMITS.metadata_bytes,
+          "proof budget")
+    for root, count in needed.items():
+        # A complete layer needs no uncles. Split large trees into aligned subtrees.
+        width = 1 << (count-1).bit_length()
+        batch = min(width, 512)
+        data = bytearray()
+        for start in range(0, width, batch):
+            query = root + pack("!IIII", (layout.piece//BLOCK).bit_length()-1,
+                                start, batch, batch.bit_length()-2)
+            send(sock, b"\x15" + query)
+            reply = message(b"\x16")
+            check(reply.startswith(query) and len(reply) == len(query)+batch*32, "proof reply")
+            data.extend(reply[len(query):])
+        check(data[count*32:] == blank(layout.piece)*(width-count), "proof padding")
+        layer = bytes(data[:count*32])
+        verify_layer(layout.piece, root, count, layer)
+        layers[root] = layer
+    suffix = b"12:piece layers" + bencode(layers) if layout.v2 else b""
+    return inspect(b"d4:info" + layout.info + suffix + b"e")
+
+
+def resolve(uri, cancelled):
+    requested = topics(uri)
+    guard()
+    deadline = monotonic()+8
+    for attempt in range(3):
+        if cancelled():
+            raise InterruptedError
+        check(monotonic() < deadline, "timeout")
+        try:
+            with socket.socket() as sock:
+                sock.settimeout(1)
+                sock.connect(PEER)
+                return exchange(sock, requested, deadline, cancelled)
+        except InterruptedError:
+            raise
+        except (ValueError, OSError):
+            if attempt == 2:
+                raise ValueError("metadata unavailable") from None
