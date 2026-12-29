@@ -11,6 +11,40 @@ from verify import bencode
 PEER = ("127.0.0.1", 19200)
 
 
+def collect(size, request, receive):
+    # Keep a bounded request window. Only exact duplicates of accepted
+    # blocks may repeat and neither duplicates nor retries extend the deadline.
+    parts = bytearray(size)
+    count = (size + BLOCK - 1) // BLOCK
+    complete = bytearray(count)
+    duplicates = 8
+    for first in range(0, count, 8):
+        end = min(first + 8, count)
+        for i in range(first, end):
+            request(i)
+        remaining = end - first
+        while remaining:
+            reader = Reader(receive())
+            header = reader.read()
+            check(type(header) is dict, "metadata header")
+            i = header.get(b"piece")
+            check(type(i) is int and 0 <= i < end and
+                  header == {b"msg_type": 1, b"piece": i, b"total_size": size},
+                  "metadata reply")
+            part = reader.raw[reader.pos:]
+            start = i * BLOCK
+            stop = min(start + BLOCK, size)
+            check(len(part) == stop-start, "metadata block length")
+            if complete[i]:
+                check(duplicates > 0 and parts[start:stop] == part, "metadata duplicate")
+                duplicates -= 1
+                continue
+            parts[start:stop] = part
+            complete[i] = 1
+            remaining -= 1
+    return bytes(parts)
+
+
 def exchange(sock, requested, deadline, cancelled, limits=LIMITS):
     def receive(size):
         data = bytearray()
@@ -49,16 +83,9 @@ def exchange(sock, requested, deadline, cancelled, limits=LIMITS):
     size = ext.get(b"metadata_size")
     check(type(channel) is int and 0 < channel < 256 and type(size) is int
           and 0 < size <= limits.metadata_bytes, "metadata offer")
-    parts = bytearray()
-    for i, start in enumerate(range(0, size, BLOCK)):
-        send(sock, bytes([20, channel]) + bencode({b"msg_type": 0, b"piece": i}))
-        reader = Reader(message(b"\x14\7"))
-        check(reader.read() == {b"msg_type": 1, b"piece": i, b"total_size": size},
-              "metadata reply")
-        part = reader.raw[reader.pos:]
-        check(len(part) == min(BLOCK, size-start), "metadata block length")
-        parts.extend(part)
-    layout = match_info(bytes(parts), requested, limits)
+    info = collect(size, lambda i: send(sock, bytes([20, channel]) + bencode(
+        {b"msg_type": 0, b"piece": i})), lambda: message(b"\x14\7"))
+    layout = match_info(info, requested, limits)
     check(not layout.private, "private source requires tracker authorization")
     layers = {}
     needed = layout.required()

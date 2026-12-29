@@ -47,5 +47,7 @@ test "$(grep -c '^repeat [0-9] complete .* blocks' "$work/results")" = 10
 test "$(grep -c '^restart .* blocks' "$work/results")" = 20
 test "$(grep -c ' refused$' "$work/results")" = 17
 test "$(grep -c '^verified 40 cases 37 offline workers$' "$work/results")" = 2
+test "$(grep -c '^verified delayed selection$' "$work/results")" = 7
+echo "BT-02 lab passed 7 delayed selections after restart"
 echo "BT-01 lab passed 40 local and 40 HTTPS inputs"
 echo "BT-11 lab: 4 isolation controls, 40 initial transfers, 20 restarts, 17 refusals"

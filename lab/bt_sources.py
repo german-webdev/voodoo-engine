@@ -26,7 +26,9 @@ def cases(inputs):
         for limit in range(1, 6):
             # v1 packs the three files into two pieces. Aligned formats need three.
             yield raw, 6 if limit == 3 and kind == "v1" else limit, "invalid"
-        for bad in (b"d4:info" + bencode(decode(raw)[b"info"]) + raw[1:],
+        entry = b"4:info" + bencode(decode(raw)[b"info"])
+        require(raw.count(entry) == 1, "unique info span")
+        for bad in (raw.replace(entry, entry*2),
                     raw.replace(b"i262144e", b"i0262144e"), b"999999999999999999999:"+raw,
                     raw + b"e", raw.replace(b"i262144e", b"i0e"),
                     raw.replace(b"6:ve-set", b"2:..")):

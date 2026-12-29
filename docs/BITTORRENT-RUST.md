@@ -39,6 +39,14 @@ Each batch sends 40 framed inputs to the [Rust inspector](../lab/examples/bt_ins
 
 All 37 invalid inputs must leave no pending admission. Three exceed the byte limit before worker startup. Count 37 workers per batch including the three valid cases. Require clean exits, no observed network destinations under ETW or strace and an empty working directory afterward. The inspector supplies no grant or native binding and never prepares a transfer. The directory check alone cannot exclude transient file opens. These batches give no evidence of tracker or payload behavior after prepare.
 
+## Delayed selection
+
+The [BT-02 peer](../lab/bt_magnets.py) generates a separate 183-file fixture. Each format has multiple 16 KiB metadata blocks. Verify the advertised handshake topic independently for both v1 encodings, v2 alone and all four hybrid variants. The peer sends the blocks in reverse order and repeats one exactly. An offline test crosses a request window boundary and exercises the duplicate limit.
+
+For each magnet the first Rust owner must recover from a rejection and an inconsistent total size. Require one verified manifest and a 15-second delay before exit. The peer expects no extra bytes on the metadata connections and no new connection during the delay. Leave the staging directory empty. The supervisor starts a new owner from the same input without resume data. It requires a conflicting duplicate and a canonical but forged info dictionary to fail before a valid retry succeeds. Require the same manifest ID and admitted digest, the second file's exact piece set and bytes, then one complete staged result with every file verified. Each owner has an independent trace. Require all seven cases to succeed.
+
+This covers a supervisor restart between resolution and selection. No production queue, persistent task row, public discovery, upload or publication is exercised. Keep queue deduplication and crash recovery outside this result. The deliberate delay is not a performance sample.
+
 ## Evidence boundary
 
 The first Ubuntu CI run stopped during observer admission. A connected send lacked the expected address evidence. The single-threaded control client is now traced through close as well as connect. The observer correlates process, descriptor, protocol and destination, rejects reuse after close and checks endpoint or inode information when available.
@@ -51,4 +59,4 @@ The first [mainline Ubuntu job](https://github.com/german-webdev/voodoo-engine/a
 
 The Rust sequence now also requires ten more v2 transfers alternating local metainfo and magnets, each followed by a fresh restart after truncation. This brings the required counts to 40 initial transfers, 20 restarts and 17 refusals. An earlier failure cannot be discarded by retrying.
 
-Windows 11 x64 NTFS passed the offline Rust protocol tests. The Linux namespace and strace observer cannot serve as Windows evidence. Use the [Windows trial](BITTORRENT-WINDOWS.md) for native observation on disconnected targets. Neither Windows Server nor an ARM runner substitutes for x64 desktop Windows. Require the exact controls and transfer matrix on each target. Report source inspection separately. Keep the remaining BT-02 through BT-10 and PERF-07 gates open. A pinned wheel and process teardown cannot establish complete native build provenance, distribution clearance, in-process FFI drain, mobile portability or resource qualification.
+Windows 11 x64 NTFS passed the offline Rust protocol tests. The Linux namespace and strace observer cannot serve as Windows evidence. Use the [Windows trial](BITTORRENT-WINDOWS.md) for native observation on disconnected targets. Neither Windows Server nor an ARM runner substitutes for x64 desktop Windows. Require the exact controls and transfer matrix on each target. Report source inspection separately. Keep the remaining BT-03 through BT-10 and PERF-07 gates open. A pinned wheel and process teardown cannot establish complete native build provenance, distribution clearance, in-process FFI drain, mobile portability or resource qualification.
