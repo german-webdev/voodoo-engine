@@ -247,3 +247,14 @@ if __name__ == "__main__":
         for scenario in DESTINATIONS:
             run(inputs, scenario)
         suite(inputs, cmd)
+        if len(sys.argv) == 3:
+            # Exercise the transition around the intermittent mainline failure.
+            # Every attempt must pass, including the first one.
+            files = expected(inputs, "ve-edge")
+            torrent = inputs / "ve-edge-v2-open.torrent"
+            top = decode(torrent.read_bytes())
+            for i in range(10):
+                magnet = i % 2 == 1
+                source = torrent.with_suffix(".magnet") if magnet else torrent
+                print("repeat", i, end=" ", flush=True)
+                trial(cmd, source.read_bytes(), top, files, "recover" if magnet else "", restart=True)

@@ -110,6 +110,10 @@ impl Worker {
             match self.replies.recv_timeout(TICK) {
                 Ok(value) => {
                     let result = validate_reply(value, op);
+                    if result == Err(Error::Unconfirmed) {
+                        // Only the owner's fixed operation names can reach diagnostics.
+                        eprintln!("BT failure {}", op.unwrap_or("admit"));
+                    }
                     if result.is_err() {
                         self.wait_exit()?;
                     }
@@ -117,6 +121,7 @@ impl Worker {
                 }
                 Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
                 _ => {
+                    eprintln!("BT channel failure {}", op.unwrap_or("admit"));
                     self.abort();
                     return Err(Error::Unconfirmed);
                 }
