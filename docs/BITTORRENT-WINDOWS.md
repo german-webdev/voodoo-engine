@@ -53,7 +53,7 @@ After BT-02 require all 28 [discovery and transport trials](BITTORRENT-RUST.md#d
 
 Then require all 12 [transfer policy trials](BITTORRENT-RUST.md#transfer-policy). A private peer can receive a Windows reset when the owner retires the handle. Accept that termination only at a complete frame boundary after validating the extension handshake. Payload trials still require a served block before accepting a reset.
 
-Require all nine [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding) after the policy matrix. Keep the synthetic published result separate from the native staging grant. Require complete frames, the same approved destinations and zero modification or repair of a replaced result.
+Require all 15 [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding) after the policy matrix. Require two worker starts and exits for the five restart cases and one for the other cases. Keep the synthetic published result separate from the native staging grant. Require complete frames, the same approved destinations and zero modification or repair of a replaced result.
 
 ## Observations
 

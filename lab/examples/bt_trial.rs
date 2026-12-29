@@ -30,17 +30,31 @@ fn trial() -> Result<(), Error> {
     let mut seeding = Seed::Off;
     let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
         Some(
-            which @ ("--seed-ratio" | "--seed-time" | "--seed-first" | "--seed-last"
-            | "--seed-manual" | "--seed-change" | "--seed-edit"),
+            which @ ("--seed-ratio"
+            | "--seed-time"
+            | "--seed-first"
+            | "--seed-last"
+            | "--seed-manual"
+            | "--seed-change"
+            | "--seed-edit"
+            | "--seed-restart"
+            | "--seed-pause-change"
+            | "--seed-resume-time"
+            | "--seed-satisfied"),
         ) => {
             use std::num::{NonZeroU32, NonZeroU64};
             rate = NonZeroU64::new(65536);
             seeding = match which {
-                "--seed-time" => Seed::Timed(NonZeroU64::new(2).unwrap()),
-                "--seed-ratio" => Seed::Ratio(NonZeroU32::new(500).unwrap()),
-                "--seed-first" | "--seed-last" => Seed::FirstOf {
+                "--seed-time" | "--seed-resume-time" => Seed::Timed(NonZeroU64::new(2).unwrap()),
+                "--seed-ratio" | "--seed-restart" => Seed::Ratio(NonZeroU32::new(500).unwrap()),
+                "--seed-first" | "--seed-last" | "--seed-satisfied" => Seed::FirstOf {
                     seconds: NonZeroU64::new(if which == "--seed-first" { 2 } else { 30 }).unwrap(),
-                    ratio_milli: NonZeroU32::new(500).unwrap(),
+                    ratio_milli: NonZeroU32::new(if which == "--seed-satisfied" {
+                        250
+                    } else {
+                        500
+                    })
+                    .unwrap(),
                 },
                 _ => Seed::UntilStopped,
             };
@@ -282,7 +296,11 @@ fn trial() -> Result<(), Error> {
             session.seed_read_only(&published),
             Err(Error::Blocked)
         ));
-        let deadline = Instant::now() + Duration::from_secs(14);
+        let mut restarting = matches!(
+            which,
+            "--seed-restart" | "--seed-pause-change" | "--seed-resume-time"
+        );
+        let deadline = Instant::now() + Duration::from_secs(24);
         loop {
             let status = session.sample()?;
             if let State::SeedStopped(reason) = status.state {
@@ -301,6 +319,26 @@ fn trial() -> Result<(), Error> {
             }
             if !matches!(status.state, State::Seeding) || Instant::now() >= deadline {
                 return Err(Error::Unconfirmed);
+            }
+            if restarting && status.uploaded >= (1 << 18) + 3 * 16384 {
+                session.pause()?;
+                session.pause()?;
+                let before = session.sample()?;
+                assert!(matches!(before.state, State::Paused));
+                assert_eq!(before.peers, 0);
+                assert!(matches!(session.run(1), Err(Error::Blocked)));
+                assert!(matches!(session.seed_read_only(&root), Err(Error::Blocked)));
+                println!("paused {}", before.uploaded);
+                std::thread::sleep(Duration::from_millis(2200));
+                let after = session.sample()?;
+                assert_eq!(before.uploaded, after.uploaded);
+                assert_eq!(before.seed_seconds, after.seed_seconds);
+                session.seed_read_only(&published)?;
+                assert!(matches!(
+                    session.seed_read_only(&published),
+                    Err(Error::Blocked)
+                ));
+                restarting = false;
             }
             if which == "--seed-manual" && status.uploaded > (1 << 18) {
                 session.stop_seed()?;

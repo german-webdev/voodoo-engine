@@ -1,4 +1,5 @@
 """Read-only, outbound seed for a verified single-file TCP lab grant."""
+from hashlib import sha256
 from pathlib import Path
 import socket
 import stat
@@ -34,18 +35,31 @@ def stamp(path):
 
 class Seed:
     """The owner keeps the libtorrent session paused and its staging lease live."""
-    def __init__(self, lt, session, handle, layout, source, root, rate, limits):
+    def __init__(self, lt, session, handle, layout, source, root, rate, limits, history=None):
         self.lt, self.session, self.handle = lt, session, handle
         self.source, self.layout = source, layout
         self.rate = rate
         self.seconds, self.ratio = limits
         self.path = Path(root, *layout.files[0].path)
-        self.signature = stamp(self.path)
-        self.snapshot = self.contents()
-        recheck(root, layout, lambda: False)
-        self.next_check = 0
-        self.check_file()
+        self.carried = history[1] if history else 0
         self.connected = False
+        try:
+            self.signature = stamp(self.path)
+            self.file_id = sha256(repr(self.signature).encode("ascii")).hexdigest()
+            if history is not None and self.file_id != history[2]:
+                raise Stopped("changed")
+            self.snapshot = self.contents()
+            recheck(root, layout, lambda: False)
+            self.next_check = 0
+            self.check_file()
+        except (ValueError, OSError):
+            if history is None:
+                raise
+            self.file_id = history[2]
+            self.started = self.end = monotonic()
+            self.reason = "changed"
+            self.thread = None
+            return
         self.stop = Event()
         self.started = monotonic()
         self.end = None
@@ -71,13 +85,18 @@ class Seed:
         except OSError:
             raise Stopped("changed") from None
 
+    def elapsed(self):
+        return self.carried+int(((self.end or monotonic())-self.started)*1_000_000_000)
+
     def counters(self):
         # The sender publishes its terminal state after the last counter update.
         reason = self.reason
-        return dict(uploaded=self.source.uploaded, seconds=int((self.end or monotonic())-self.started),
+        return dict(uploaded=self.source.uploaded, elapsed=self.elapsed(), file_id=self.file_id,
                     state=reason, peers=int(self.connected))
 
     def close(self):
+        if self.thread is None:
+            return
         self.stop.set()
         self.thread.join(12)
         check(not self.thread.is_alive(), "seed drain")
@@ -85,7 +104,7 @@ class Seed:
     def tick(self):
         if self.stop.is_set():
             raise Stopped("manual")
-        if self.seconds and monotonic()-self.started >= self.seconds:
+        if self.seconds and self.elapsed() >= self.seconds*1_000_000_000:
             raise Stopped("time")
         if self.ratio and self.source.uploaded*1000 >= self.source.total*self.ratio:
             raise Stopped("ratio")

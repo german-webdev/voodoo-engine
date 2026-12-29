@@ -20,13 +20,20 @@ def target(line):
     return match[2], int(match[1])
 
 
-def audit(logs, allowed, ports):
+def audit(logs, allowed, ports, processes=0):
+    launches = 0
     seen, attached, writes = set(), set(), set()
     utp = ("UDP", "sendto", "127.0.0.1", 19203) in allowed
     bound, listening, accepted = set(), set(), 0
     for lines in logs:
         require(lines and lines[-1] == "+++ exited with 0 +++", "incomplete network trace")
+        started = False
         for line in lines:
+            if line.startswith("execve("):
+                require(not started and line.endswith("= 0"), "unexpected launch")
+                started = True
+                launches += 1
+                continue
             call = line.partition("(")[0]
             if call in ("socket", "getsockname", "getpeername", "setsockopt", "getsockopt",
                         "shutdown", "recvfrom", "recvmsg", "recvmmsg") or line.startswith(("--- ", "+++ ")):
@@ -83,22 +90,23 @@ def audit(logs, allowed, ports):
                         "unobserved source port")
     if utp:
         require(len(listening) == 1 and accepted == 1, "missing inbound probe")
+    require(launches == processes, "missing process evidence")
     require(writes <= attached, "unobserved connection")
     require(seen == allowed, "destination mismatch")
 
 
-def observe(cmd, wd, allowed, ports, timeout=60):
+def observe(cmd, wd, allowed, ports, timeout=60, *, workers=1):
     guard()
     if sys.platform == "win32":
-        with bt_windows.trace(allowed, workers=1) as client:
+        with bt_windows.trace(allowed, workers=workers) as client:
             return bt_windows.run(cmd, wd, client, timeout)
     with tempfile.TemporaryDirectory() as logs:
         env = dict(PATH="/usr/bin:/bin", HOME=str(wd), TMPDIR=str(wd),
                    VE_PARENT_NET=os.environ["VE_PARENT_NET"])
         result = subprocess.run(["timeout", "-k", "2", str(timeout), "strace", "-ff", "-yy",
                                  "-s", "0", "-o", str(Path(logs)/"trace"),
-                                 "-e", "trace="+TRACE, *cmd], cwd=wd, env=env, text=True,
+                                 "-e", "trace="+TRACE+",execve,execveat", *cmd], cwd=wd, env=env, text=True,
                                 stdout=subprocess.PIPE, check=True, timeout=timeout+10)
-        audit([p.read_text().splitlines() for p in Path(logs).glob("trace.*")], allowed, ports)
+        audit([p.read_text().splitlines() for p in Path(logs).glob("trace.*")], allowed, ports, workers+1)
     guard()
     return result.stdout.split()
