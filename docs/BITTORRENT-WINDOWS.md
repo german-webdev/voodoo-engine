@@ -55,6 +55,8 @@ Then require all 12 [transfer policy trials](BITTORRENT-RUST.md#transfer-policy)
 
 Require all 16 [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding) after the policy matrix. Require two worker starts and exits for the five restart cases and one for the other cases. Keep the synthetic published result separate from the native staging grant. Require complete frames, the same approved destinations and zero modification or repair of a replaced result.
 
+Finally run the [privacy trials](BITTORRENT-RUST.md#magnet-consent-and-parallel-transfers). Require an empty ETW destination set and no child process for 120 seconds. Require two child lifetimes and exact destinations for each concurrent transfer. Check the tracker and DHT topics independently.
+
 ## Observations
 
 The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Windows 11 Enterprise Evaluation 26H2 build 26300.9457. Both used four virtual processors with 6 GiB and 8 GiB respectively and no network adapter. Retain the following failures when evaluating later attempts.

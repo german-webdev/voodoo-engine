@@ -52,6 +52,11 @@ test "$(grep -c '^verified delayed selection$' "$work/results")" = 7
 test "$(grep -c '^verified discovery ' "$work/results")" = 28
 test "$(grep -c '^Policy lab .* passed$' "$work/results")" = 12
 test "$(grep -c '^Read-only lab .* passed$' "$work/results")" = 16
+test "$(grep -c '^Consent lab 120 seconds passed$' "$work/results")" = 1
+for kind in v1 v2 hybrid; do
+    test "$(grep -Fxc "Concurrent lab $kind passed" "$work/results")" = 1
+done
+echo "Privacy lab passed 120 seconds of silence and 3 concurrent transfers"
 echo "Read-only lab passed 16 seed trials"
 echo "Policy lab passed 12 upload, PEX and private tracker trials"
 echo "Discovery lab passed 28 tracker, DHT, privacy and transport trials"

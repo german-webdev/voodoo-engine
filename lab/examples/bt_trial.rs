@@ -1,4 +1,7 @@
 //! One trial owned by Rust. Only launch via the isolated supervisor.
+#[path = "bt_trial/privacy.rs"]
+mod privacy;
+
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
@@ -101,8 +104,27 @@ fn trial() -> Result<(), Error> {
                 .read_to_end(&mut raw)
         })
         .map_err(|_| Error::Storage)?;
+    match mode.as_deref().and_then(|p| p.to_str()) {
+        Some("--silence") => return privacy::silence(&mut backend, &limits, &raw),
+        Some("--parallel") => return privacy::concurrent(&mut backend, &limits, &raw),
+        _ => {}
+    }
     let cancel = AtomicBool::new(false);
-    let inspected = if raw.starts_with(b"magnet:") {
+    let inspected = if raw.starts_with(b"magnet:") && discovery != Discovery::LabSeed {
+        let uri = std::str::from_utf8(&raw).map_err(|_| Error::Invalid)?;
+        let prior = backend.stage_magnet(uri)?;
+        let current = backend.stage_magnet(uri)?;
+        assert!(matches!(
+            backend.approve_magnet(&prior, &limits, discovery, &cancel),
+            Err(Error::Blocked)
+        ));
+        let result = backend.approve_magnet(&current, &limits, discovery, &cancel);
+        assert!(matches!(
+            backend.approve_magnet(&current, &limits, discovery, &cancel),
+            Err(Error::Blocked)
+        ));
+        result
+    } else if raw.starts_with(b"magnet:") {
         backend.resolve(
             std::str::from_utf8(&raw).map_err(|_| Error::Invalid)?,
             &limits,
