@@ -16,7 +16,7 @@ Confirm the [release tree](https://github.com/arvidn/libtorrent/tree/87b77c039e9
 
 ## Build and verify
 
-Use a clean shell without custom compiler or build hooks. Set `$archives` to the input directory and `$cmake` to the full executable path. Use a short private checkout path and two new build directories under the ignored target directory. Do not reuse intermediate objects.
+Use a clean shell without custom compiler or build hooks. Set `$archives` to the input directory and `$cmake` to the full executable path. Use a short private checkout path and two new build directories under the ignored target directory. Avoid whitespace, quotes and equals signs in the build path. Do not reuse intermediate objects.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -31,12 +31,14 @@ if ((Get-FileHash $wheel).Hash -ne (Get-FileHash "target/native-b/$module").Hash
 }
 ```
 
-The expected final module digest is `736d410b74b5c875fff18c775df1bb34219df6455be41b8e52fe61e6f78ca742`. Only that source-built module may enter the kit as `libtorrent.pyd`. The previous wheel keeps its own archive digest, filename and module digest. Both the supervisor and the worker check the module before use. Follow the [host and guest checks](BITTORRENT-WINDOWS.md) and report the kit, owner and module hashes separately. A mismatch or failed trace invalidates the run.
+The expected final module digest is `41af8a1b7ae612d1ba04fd3ac8be57371e9f68e996d9991a41792e235ee10faf`. Only that source-built module may enter the kit as `libtorrent.pyd`. The previous wheel keeps its own archive digest, filename and module digest. Both the supervisor and the worker check the module before use. Follow the [host and guest checks](BITTORRENT-WINDOWS.md) and report the kit, owner and module hashes separately. A mismatch or failed trace invalidates the run.
 
 ## Build boundary
 
 The profile links Boost.Python and libtorrent statically into the module and uses the dynamic Microsoft CRT. Compile the 27 non-NumPy Boost.Python sources with C++17. Use the upstream CMake Release targets with ABI 2, DHT, extensions and encryption, without WebTorrent, native OpenSSL, GnuTLS or Libgcrypt. The host implements HTTPS with the pinned Python runtime. Native tracker and web seed access stay disabled. This profile does not establish native TLS support. No package is installed or published.
 
-Two initial builds matched but contained absolute Boost.Asio source locations. Disable source location capture in the final configuration. The intermediate static archives can differ by build directory even when the linked extension matches. Compare the final extension without rewriting its bytes. The ABI 2 trial first failed during preparation with the removed local exemption setting, then during sampling with the removed paused property. Use a global peer class filter and the status flag bitmask. Keep the positive and zero-upload peer challenges and disk barriers mandatory.
+Two initial builds matched but contained absolute Boost.Asio source locations. Disabling source location capture removed the paths. The next pair matched with separate object directories but shared sources. A fresh extraction changed the digest and failed the build. Use `/Brepro` with `/experimental:deterministic` and map the entire build root, including the extracted sources, to a fixed logical location with `/pathmap`. The builder supplies these compiler options through a private child environment. The intermediate static archives can differ by build directory even when the linked extension matches. Compare the final extension without rewriting its bytes.
+
+The ABI 2 trial first failed during preparation with the removed local exemption setting, then during sampling with the removed paused property. Use a global peer class filter and the status flag bitmask. Keep the positive and zero-upload peer challenges and disk barriers mandatory.
 
 A local repeat is evidence for one compiler and environment. It does not establish a hermetic toolchain, Linux reproducibility, third-party notices, runtime redistribution clearance, mobile support, direct C ABI ownership or teardown under load. Keep the existing wheel as a control. A rollback can use the original wheel input and a fresh kit. Never loosen a pin to accept a different output.

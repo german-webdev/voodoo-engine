@@ -60,6 +60,7 @@ def build(archives, cmake, root):
             "8093294e46d7e324b666def1c490df925ba4e83e8cd421e4dc3bc8a41d44d5e6", "headers")
     require(digest(Path(sys.base_prefix)/"libs/python313.lib") ==
             "31a751e30826f9ef697b3ea8017206a113deb21b49ac8d29f49f06a89f2901e6", "import library")
+    require(not any(c.isspace() or c in '="' for c in str(root)), "unsupported build path")
     root.mkdir()
     unpack(archives/"libtorrent.tar.gz",
            "8be5ddd1c442a9e6658084fdd8dc8133a87a102d47e408a02200b2db7a88aa2c",
@@ -91,6 +92,10 @@ set_target_properties(boost_python313 PROPERTIES STATIC_LIBRARY_OPTIONS "/Brepro
     for key in ("CL", "_CL_", "LINK", "_LINK_", "CMAKE_TOOLCHAIN_FILE", "PYTHONPATH", "PYTHONHOME"):
         env.pop(key, None)
 
+    # Normalize internal names as well as linker timestamps. Keep the
+    # native path in CL so CMake does not reinterpret backslash escapes.
+    env["CL"] = f"/experimental:deterministic /pathmap:{root}=C:\\ve-source"
+
     def compile_target(source, out, target, *options):
         dest = root/out
         subprocess.run([cmake, "-S", root/source, "-B", dest, "-G", "Visual Studio 16 2019",
@@ -121,7 +126,7 @@ set_target_properties(boost_python313 PROPERTIES STATIC_LIBRARY_OPTIONS "/Brepro
     module = root/"binding/bindings/python/Release/libtorrent.cp313-win_amd64.pyd"
     result = digest(module)
     print("Binding SHA256", result)
-    require(result == "736d410b74b5c875fff18c775df1bb34219df6455be41b8e52fe61e6f78ca742", "binding digest")
+    require(result == "41af8a1b7ae612d1ba04fd3ac8be57371e9f68e996d9991a41792e235ee10faf", "binding digest")
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ class Corpus(unittest.TestCase):
         self.assertEqual(windows_pin("__init__.cp313-win_amd64.pyd"),
                          "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7")
         self.assertEqual(windows_pin("libtorrent.pyd"),
-                         "736d410b74b5c875fff18c775df1bb34219df6455be41b8e52fe61e6f78ca742")
+                         "41af8a1b7ae612d1ba04fd3ac8be57371e9f68e996d9991a41792e235ee10faf")
 
     def test_worker_count(self):
         from bt_network import audit

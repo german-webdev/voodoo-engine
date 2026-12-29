@@ -36,7 +36,7 @@ def package(executable, interpreter, runtime, wheel, destination):
         files["runtime/" + name] = pinned(Path(runtime) / name, digest)
     if Path(wheel).suffix == ".pyd":
         files["wheel/libtorrent/libtorrent.pyd"] = pinned(
-            wheel, "736d410b74b5c875fff18c775df1bb34219df6455be41b8e52fe61e6f78ca742")
+            wheel, "41af8a1b7ae612d1ba04fd3ac8be57371e9f68e996d9991a41792e235ee10faf")
         print("Source-built Windows binding")
     else:
         with ZipFile(BytesIO(pinned(wheel,
