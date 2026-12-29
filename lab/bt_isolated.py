@@ -75,21 +75,32 @@ def serve(sock, topic, pieces, torrent, udp):
 
 def observe(trace, allowed):
     seen = set()
-    connected = set()
+    connected = {}
     for line in trace.read_text().splitlines():
         if "<NETLINK:[ROUTE:" in line and "sa_family=AF_NETLINK, nl_pid=0," in line:
             continue  # socket.if_nameindex queries the local kernel.
+        closed = re.match(r'\s*(\d+)?\s*close\((\d+)(?:<|\))', line)
+        if closed:
+            connected.pop(closed.groups(), None)
+            continue
         call = re.match(r'\s*(\d+)?\s*(connect|sendto)\((\d+)<(TCP|UDP):\[([^\]>-]+)', line)
         require(call is not None, "missing socket type or unexpected operation")
         pid, operation, fd, protocol, source = call.groups()
-        # strace may show only the local endpoint for connected UDP sends.
-        descriptor = pid, fd, protocol, source
+        # The single-threaded client may reuse a descriptor after close.
+        # Some kernels show only an inode or a bound endpoint in -yy output.
+        descriptor = pid, fd
         if "NULL, 0)" in line and operation == "sendto":
             peer = re.search(r'->([0-9.]+):(\d+)\]', line)
+            connection = connected.get(descriptor)
+            require(connection is not None and connection[0][0] == protocol, "unobserved socket")
+            addr, identities = connection
+            require(identities.setdefault(source.isdecimal(), source) == source,
+                    "changed connected socket")
             if peer:
-                require((protocol, "connect", peer[1], int(peer[2])) in seen, "unexpected peer")
+                require(addr[2:] == (peer[1], int(peer[2])), "unexpected peer")
             else:
-                require(protocol == "UDP" and descriptor in connected, "unobserved UDP socket")
+                require("->" not in line and (source.isdecimal() or
+                        re.fullmatch(r"127\.0\.0\.1:\d+", source)), "unknown connected socket")
             continue
         dest = re.search(r'sin_port=htons\((\d+)\), sin_addr=inet_addr\("([^"]+)"\)', line)
         require(dest is not None, "unclassified socket operation")
@@ -98,7 +109,8 @@ def observe(trace, allowed):
         if addr[2] != HOST:
             require("= -1 ENETUNREACH" in line, "egress not blocked")
         elif operation == "connect":
-            connected.add(descriptor)
+            require(line.endswith(" = 0") or " = -1 EINPROGRESS" in line, "failed connect")
+            connected[descriptor] = addr, {source.isdecimal(): source}
         seen.add(addr)
     require(seen == allowed, "missing trace evidence")
 
@@ -146,7 +158,7 @@ def run(root, scenario):
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(*job) for job in jobs]
             subprocess.run(["strace", "-f", "-yy", "-qq", "-s", "0", "-o", str(trace),
-                            "-e", "trace=connect,sendto,sendmsg,sendmmsg",
+                            "-e", "trace=connect,sendto,sendmsg,sendmmsg,close,close_range,dup2,dup3",
                             sys.executable, "-B", str(Path(__file__).with_name("bt_client.py")),
                             scenario, str(root), str(output)], cwd=profile, timeout=20, check=True)
             for future in futures:

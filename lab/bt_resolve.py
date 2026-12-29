@@ -11,7 +11,7 @@ from verify import bencode
 PEER = ("127.0.0.1", 19200)
 
 
-def exchange(sock, requested, deadline, cancelled):
+def exchange(sock, requested, deadline, cancelled, limits=LIMITS):
     def receive(size):
         data = bytearray()
         while len(data) < size:
@@ -48,7 +48,7 @@ def exchange(sock, requested, deadline, cancelled):
     channel = ext[b"m"].get(b"ut_metadata")
     size = ext.get(b"metadata_size")
     check(type(channel) is int and 0 < channel < 256 and type(size) is int
-          and 0 < size <= LIMITS.metadata_bytes, "metadata offer")
+          and 0 < size <= limits.metadata_bytes, "metadata offer")
     parts = bytearray()
     for i, start in enumerate(range(0, size, BLOCK)):
         send(sock, bytes([20, channel]) + bencode({b"msg_type": 0, b"piece": i}))
@@ -58,11 +58,11 @@ def exchange(sock, requested, deadline, cancelled):
         part = reader.raw[reader.pos:]
         check(len(part) == min(BLOCK, size-start), "metadata block length")
         parts.extend(part)
-    layout = match_info(bytes(parts), requested)
+    layout = match_info(bytes(parts), requested, limits)
     check(not layout.private, "private source requires tracker authorization")
     layers = {}
     needed = layout.required()
-    check(size + sum(32*n+48 for n in needed.values()) <= LIMITS.metadata_bytes,
+    check(size + sum(32*n+48 for n in needed.values()) <= limits.metadata_bytes,
           "proof budget")
     for root, count in needed.items():
         # A complete layer needs no uncles. Split large trees into aligned subtrees.
@@ -81,10 +81,10 @@ def exchange(sock, requested, deadline, cancelled):
         verify_layer(layout.piece, root, count, layer)
         layers[root] = layer
     suffix = b"12:piece layers" + bencode(layers) if layout.v2 else b""
-    return inspect(b"d4:info" + layout.info + suffix + b"e")
+    return inspect(b"d4:info" + layout.info + suffix + b"e", limits)
 
 
-def resolve(uri, cancelled):
+def resolve(uri, cancelled, limits=LIMITS):
     requested = topics(uri)
     guard()
     deadline = monotonic()+8
@@ -96,7 +96,7 @@ def resolve(uri, cancelled):
             with socket.socket() as sock:
                 sock.settimeout(1)
                 sock.connect(PEER)
-                return exchange(sock, requested, deadline, cancelled)
+                return exchange(sock, requested, deadline, cancelled, limits)
         except InterruptedError:
             raise
         except (ValueError, OSError):

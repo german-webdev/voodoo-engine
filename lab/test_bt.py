@@ -52,6 +52,24 @@ class Corpus(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             observe(path, allowed)
 
+    def test_connected_socket_lifetime(self):
+        connect = ('71 connect(5<UDP:[127.0.0.1:31000]>, {sa_family=AF_INET, '
+                   'sin_port=htons(19201), sin_addr=inet_addr("127.0.0.1")}, 16) = 0\n')
+        send = '71 sendto(5<UDP:[84]>, "", 20, 0, NULL, 0) = 20\n'
+        allowed = {("UDP", "connect", "127.0.0.1", 19201)}
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "trace"
+            path.write_text(connect + send)
+            observe(path, allowed)
+            for bad in (send.replace("71 ", "72 "), send.replace("UDP", "TCP"),
+                        send.replace("84", "127.0.0.1:31000->127.0.0.1:53"),
+                        send.replace("84", "127.0.0.1:31001"),
+                        send + send.replace("84", "85"),
+                        "71 close(5<UDP:[84]>) = 0\n" + send, "71 dup2(7, 5) = 5\n" + send):
+                path.write_text(connect + bad)
+                with self.assertRaises(ValueError):
+                    observe(path, allowed)
+
     def test_candidate_observer(self):
         connect = ('connect(5<TCP:[44]>, {sa_family=AF_INET, sin_port=htons(19200), '
                    'sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS')
@@ -59,7 +77,19 @@ class Corpus(unittest.TestCase):
         exit_ok = "+++ exited with 0 +++"
         observe_candidate([exit_ok], False)
         observe_candidate([connect, write, exit_ok], True)
-        for bad in (connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
+        inode = 'writev(5<TCP:[44]>, [], 1) = 1'
+        observe_candidate([inode, connect, exit_ok], True)
+        bound = write.replace("->127.0.0.1:19200", "")
+        observe_candidate([connect, bound, exit_ok], True, {32100})
+        message = 'sendmsg(5<TCP:[127.0.0.1:32100]>, {msg_name=NULL, msg_iov=[]}, 0) = 1'
+        observe_candidate([connect, message, exit_ok], True, {32100})
+        for bad in (message.replace("NULL", "{sa_family=AF_INET}"),
+                    message.replace("32100", "32101")):
+            with self.assertRaises(ValueError):
+                observe_candidate([connect, bad, exit_ok], True, {32100})
+        for bad in (bound, inode.replace("44", "45"), inode.replace("TCP", "UDP"),
+                    'sendto(5<TCP:[44]>, "", 0, 0, {sa_family=AF_INET}, 16) = 0',
+                    connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
                     write.replace("19200", "53"), write.replace("TCP", "UDP"),
                     'sendmsg(5<UDP:[44]>, {msg_name=NULL}, 0) = 1',
                     'sendto(5<UNIX:[44]>, "", 0, 0, NULL, 0) = 0',

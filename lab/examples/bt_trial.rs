@@ -1,0 +1,188 @@
+//! One trial owned by Rust. Only launch via the isolated supervisor.
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+use ve_lab::{bt::*, rasterbar::Rasterbar};
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::new();
+    for b in bytes {
+        write!(result, "{b:02x}").unwrap();
+    }
+    result
+}
+
+fn trial() -> Result<(), Error> {
+    let mut args = std::env::args_os().skip(1).map(PathBuf::from);
+    let mut backend = Rasterbar::new(
+        args.next().unwrap(),
+        args.next().unwrap(),
+        args.next().unwrap(),
+    );
+    let limits = Limits {
+        metadata_bytes: 16 << 20,
+        files: 100_000,
+        pieces: 1 << 20,
+        path_bytes: 1024,
+        payload_bytes: 1 << 40,
+    };
+    let mut raw = Vec::new();
+    File::open("input")
+        .and_then(|f| {
+            f.take(limits.metadata_bytes as u64 + 1)
+                .read_to_end(&mut raw)
+        })
+        .map_err(|_| Error::Storage)?;
+    let cancel = AtomicBool::new(false);
+    let inspected = if raw.starts_with(b"magnet:") {
+        backend.resolve(
+            std::str::from_utf8(&raw).map_err(|_| Error::Invalid)?,
+            &limits,
+            Discovery::LabSeed,
+            &cancel,
+        )
+    } else {
+        backend.inspect(&raw, &limits)
+    };
+    let manifest = match inspected {
+        Ok(manifest) => manifest,
+        Err(Error::Invalid | Error::PrivateConflict) => {
+            println!("rejected");
+            return Ok(());
+        }
+        Err(Error::Cancelled) => {
+            println!("cancelled");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let digest = backend.admitted_digest().ok_or(Error::Unconfirmed)?;
+    println!("admitted {}", hex(&digest));
+    let root = std::env::current_dir()
+        .map_err(|_| Error::Storage)?
+        .join("payload");
+    let all: Vec<_> = manifest.files.iter().map(|f| f.id).collect();
+    let subset = all.len() > 1;
+    let choose = |files| Selection {
+        manifest: manifest.id,
+        files,
+    };
+    let grant = Grant {
+        task: 1,
+        epoch: 1,
+        staging_root: &root,
+        resume: None,
+    };
+    let policy = Policy {
+        discovery: Discovery::LabSeed,
+        transport: Transport::Tcp,
+        seed: Seed::Off,
+        upload_bytes_per_second: None,
+    };
+    let mut session = backend.prepare(
+        &manifest,
+        choose(if subset { vec![1] } else { all.clone() }),
+        grant,
+        policy,
+    )?;
+    if !raw.starts_with(b"magnet:") {
+        let next = backend.inspect(&raw, &limits)?;
+        let other = tempfile::tempdir_in(".").map_err(|_| Error::Storage)?;
+        let other = other.path().canonicalize().map_err(|_| Error::Storage)?;
+        for (task, staging_root) in [(1, &other), (2, &root)] {
+            assert!(matches!(
+                backend.prepare(
+                    &next,
+                    choose(all.clone()),
+                    Grant {
+                        task,
+                        epoch: 2,
+                        staging_root,
+                        resume: None
+                    },
+                    Policy {
+                        discovery: Discovery::LabSeed,
+                        transport: Transport::Tcp,
+                        seed: Seed::Off,
+                        upload_bytes_per_second: None
+                    }
+                ),
+                Err(Error::Blocked)
+            ));
+        }
+    }
+    assert!(matches!(session.run(0), Err(Error::Blocked)));
+    assert!(matches!(
+        session.select_paused(choose(vec![0, 0])),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(session.sample()?.state, State::Paused));
+    for expanded in if subset {
+        vec![false, true]
+    } else {
+        vec![true]
+    } {
+        if expanded && subset {
+            session.select_paused(choose(all.clone()))?;
+        }
+        let wanted = if expanded {
+            manifest.files.iter().map(|f| f.bytes).sum()
+        } else {
+            manifest.files[1].bytes
+        };
+        File::create_new(if expanded { "expanded" } else { "selected" })
+            .map_err(|_| Error::Storage)?;
+        session.run(1)?;
+        assert!(matches!(
+            session.select_paused(choose(all.clone())),
+            Err(Error::Blocked)
+        ));
+        assert!(matches!(session.checkpoint(), Err(Error::Blocked)));
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let progress = session.sample()?;
+            if progress.uploaded != 0
+                || progress.verified_selected > wanted
+                || Instant::now() >= deadline
+            {
+                return Err(Error::Unconfirmed);
+            }
+            if matches!(progress.state, State::Verified) && progress.verified_selected == wanted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        session.pause()?;
+        assert!(session.checkpoint()?.is_none());
+        if !expanded {
+            let path = manifest.files[1]
+                .components
+                .iter()
+                .fold(root.clone(), |p, s| p.join(s));
+            let mut file = File::open(path).map_err(|_| Error::Storage)?;
+            let mut hash = Sha256::new();
+            if io::copy(&mut file, &mut hash).map_err(|_| Error::Storage)? != wanted {
+                return Err(Error::Storage);
+            }
+            println!("subset {:x}", hash.finalize());
+        }
+    }
+    assert!(matches!(
+        session.recheck(&AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    ));
+    session.recheck(&cancel)?;
+    session.shutdown()?;
+    session.shutdown()?;
+    assert!(matches!(session.run(1), Err(Error::Blocked)));
+    println!("staged");
+    Ok(())
+}
+
+fn main() -> Result<(), Error> {
+    trial()
+}

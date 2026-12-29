@@ -1,0 +1,146 @@
+"""Line-framed control channel for the Rust lab owner. No candidate handles escape."""
+from dataclasses import replace
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import sys
+import time
+
+# The owner starts a trusted script with -I -S, including for offline inspection.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bt_adapter import cancelled, open_handle, select
+from bt_isolated import guard
+from bt_recheck import recheck
+from bt_resolve import PEER, resolve
+from bt_strict import LIMITS, check, inspect
+
+
+def receive():
+    line = sys.stdin.buffer.readline(1 << 20)
+    check(line.endswith(b"\n"), "request frame")
+    return json.loads(line)
+
+
+def reply(**fields):
+    print(json.dumps(fields, separators=(",", ":")), flush=True)
+
+
+def admit():
+    request = receive()
+    limits = replace(LIMITS, **{key: min(n, getattr(LIMITS, key))
+                                for key, n in request["limits"].items()})
+    n = request["size"]
+    check(0 < n <= limits.metadata_bytes, "input size")
+    raw = sys.stdin.buffer.read(n)
+    check(len(raw) == n, "truncated input")
+    if request["resolve"]:
+        admitted = resolve(raw, cancelled, limits)
+    else:
+        admitted = inspect(raw, limits)
+    layout = admitted.layout
+    reply(identity=list(admitted.identity), digest=list(sha256(admitted.raw).digest()),
+          v1=bool(layout.v1), v2=bool(layout.v2), private=layout.private,
+          files=[[f.path, f.size] for f in layout.files],
+          trackers=[[url.decode("ascii") for url in tier] for tier in admitted.tiers])
+    return admitted
+
+
+def binding():
+    guard()
+    pins = {(3, 10): "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87",
+            (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
+    path = Path(sys.argv[1])
+    check(sha256(path.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]), "module")
+    spec = spec_from_file_location("libtorrent", path)
+    lt = module_from_spec(spec)
+    spec.loader.exec_module(lt)
+    check(lt.__version__.startswith("2.1.3."), "libtorrent version")
+    return lt
+
+
+def serve(admitted):
+    msg = receive()
+    if msg["op"] == "shutdown":
+        reply()
+        return
+    check(msg["op"] == "prepare" and not admitted.layout.private, "prepare")
+    root = Path(msg["root"])
+    lt = binding()
+    session, handle, indices, count = open_handle(lt, admitted, root)
+    layout = admitted.layout
+    running = False
+    retry = 0
+    wanted = []
+    try:
+        reply()
+        while True:
+            msg = receive()
+            op = msg["op"]
+            if op == "shutdown":
+                break
+            if op == "run":
+                check(not running, "already running")
+                wanted = msg["files"]
+                priorities = select(bytes(msg["identity"]), admitted, wanted, indices, count)
+                handle.prioritize_files(priorities)
+                deadline = time.monotonic()+5
+                while True:
+                    current = handle.get_file_priorities()
+                    if all(current[index] == priorities[index] for i, index in enumerate(indices)
+                           if layout.files[i].size):
+                        break
+                    check(time.monotonic() < deadline, "selection timeout")
+                    time.sleep(.01)
+                handle.resume()
+                handle.connect_peer(PEER)
+                running = True
+                retry = time.monotonic()+1
+            elif op == "sample":
+                status = handle.status()
+                check(not status.errc.value() and not status.total_payload_upload, "session error")
+                progress = handle.file_progress(lt.torrent_handle.piece_granularity)
+                observed = msg["files"]
+                done = running and status.is_finished and all(
+                    progress[indices[i]] == layout.files[i].size for i in wanted)
+                if running and not done and not status.num_peers and time.monotonic() >= retry:
+                    handle.connect_peer(PEER)
+                    retry = time.monotonic()+1
+                session.pop_alerts()
+                reply(verified=sum(progress[indices[i]] for i in observed),
+                      peers=status.num_peers, uploaded=status.total_payload_upload, done=done)
+                continue
+            elif op == "pause":
+                check(running, "not running")
+                session.pop_alerts()
+                handle.pause()
+                deadline = time.monotonic()+5
+                while not any(isinstance(a, lt.torrent_paused_alert) for a in session.pop_alerts()):
+                    check(time.monotonic() < deadline, "pause timeout")
+                    time.sleep(.01)
+                running = False
+            elif op == "recheck":
+                check(not running, "pause first")
+                recheck(root, layout, cancelled)
+            else:
+                raise ValueError("unknown request")
+            reply()
+    finally:
+        session.remove_torrent(handle)
+    reply()
+
+
+if __name__ == "__main__":
+    try:
+        value = admit()
+    except InterruptedError:
+        reply(error="cancelled")
+    except ValueError:
+        reply(error="invalid")
+    else:
+        try:
+            serve(value)
+        except InterruptedError:
+            reply(error="cancelled")
+        except (RuntimeError, ValueError, OSError):
+            reply(error="failed")

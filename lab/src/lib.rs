@@ -1,5 +1,6 @@
 //! The lab owns all fixture knowledge. The engine only sees lengths, digests and leases.
 pub mod bt;
+pub mod rasterbar;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use voodoo_engine::*;

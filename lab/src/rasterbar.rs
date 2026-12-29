@@ -1,0 +1,607 @@
+//! Rust owner for a single isolated libtorrent lab worker.
+//! The child retains immutable inspected bytes. Only bounded protocol messages
+//! cross the process boundary, never a library handle or callback.
+use crate::bt::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_INPUT: usize = 16 << 20;
+const MAX_REPLY: u64 = 48 << 20;
+const TICK: Duration = Duration::from_millis(20);
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-1";
+type Result<T> = std::result::Result<T, Error>;
+
+struct Worker {
+    child: Child,
+    commands: Option<mpsc::SyncSender<Vec<u8>>>,
+    replies: mpsc::Receiver<Value>,
+    pump: Option<thread::JoinHandle<()>>,
+    retired: bool,
+}
+
+impl Worker {
+    fn start(adapter: &Rasterbar) -> Result<Self> {
+        let mut child = Command::new(&adapter.python)
+            .args(["-I", "-S", "-B"])
+            .arg(&adapter.script)
+            .arg(&adapter.module)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Error::Unsupported)?;
+        let mut input = child.stdin.take().ok_or(Error::Unconfirmed)?;
+        let mut output = BufReader::new(child.stdout.take().ok_or(Error::Unconfirmed)?);
+        let (commands, requests) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (sender, replies) = mpsc::sync_channel(1);
+        // Keep both blocking pipe directions off the owner so cancellation
+        // and deadlines also apply while sending large metainfo.
+        let pump = thread::Builder::new()
+            .spawn(move || {
+                for request in requests {
+                    if input.write_all(&request).is_err() {
+                        break;
+                    }
+                    let mut line = Vec::new();
+                    if output
+                        .by_ref()
+                        .take(MAX_REPLY)
+                        .read_until(b'\n', &mut line)
+                        .is_err()
+                        || line.last() != Some(&b'\n')
+                    {
+                        break;
+                    }
+                    let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
+                        break;
+                    };
+                    if !reply.is_object() || sender.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+                Error::Unconfirmed
+            })?;
+        Ok(Self {
+            child,
+            commands: Some(commands),
+            replies,
+            pump: Some(pump),
+            retired: false,
+        })
+    }
+
+    fn call(&mut self, msg: Value, body: &[u8], cancel: Option<&AtomicBool>) -> Result<Value> {
+        if self.retired {
+            return Err(Error::Unconfirmed);
+        }
+        let op = msg["op"].as_str();
+        let mut bytes = msg.to_string().into_bytes();
+        if bytes.len() >= 1 << 20 || body.len() > MAX_INPUT {
+            return Err(Error::Invalid);
+        }
+        bytes.push(b'\n');
+        bytes.extend_from_slice(body);
+        self.commands
+            .as_ref()
+            .ok_or(Error::Unconfirmed)?
+            .try_send(bytes)
+            .map_err(|_| Error::Unconfirmed)?;
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                self.abort();
+                return Err(Error::Cancelled);
+            }
+            match self.replies.recv_timeout(TICK) {
+                Ok(value) => {
+                    let result = validate_reply(value, op);
+                    if result.is_err() {
+                        self.wait_exit()?;
+                    }
+                    return result;
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
+                _ => {
+                    self.abort();
+                    return Err(Error::Unconfirmed);
+                }
+            }
+        }
+    }
+
+    fn wait_exit(&mut self) -> Result<()> {
+        self.commands.take();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|_| Error::Unconfirmed)? {
+                self.retired = true;
+                if let Some(pump) = self.pump.take() {
+                    pump.join().map_err(|_| Error::Unconfirmed)?;
+                }
+                return status.success().then_some(()).ok_or(Error::Unconfirmed);
+            }
+            if Instant::now() >= until {
+                self.abort();
+                return Err(Error::Unconfirmed);
+            }
+            thread::sleep(TICK);
+        }
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.call(json!({"op":"shutdown"}), &[], None)?;
+        self.wait_exit()
+    }
+
+    fn abort(&mut self) {
+        self.commands.take();
+        let _ = self.child.kill();
+        self.retired = self.child.wait().is_ok();
+        if self.retired
+            && let Some(pump) = self.pump.take()
+        {
+            let _ = pump.join();
+        }
+    }
+}
+
+fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
+    let fields = value.as_object().ok_or(Error::Unconfirmed)?;
+    if fields.contains_key("error") {
+        return Err(match (fields.len(), value["error"].as_str()) {
+            (1, Some("invalid")) => Error::Invalid,
+            (1, Some("cancelled")) => Error::Cancelled,
+            _ => Error::Unconfirmed,
+        });
+    }
+    let keys: &[&str] = match op {
+        None => &[
+            "identity", "digest", "v1", "v2", "private", "files", "trackers",
+        ],
+        Some("sample") => {
+            if !value["done"].is_boolean()
+                || value["verified"].as_u64().is_none()
+                || value["uploaded"] != 0
+                || value["peers"]
+                    .as_u64()
+                    .is_none_or(|n| u32::try_from(n).is_err())
+            {
+                return Err(Error::Unconfirmed);
+            }
+            &["verified", "peers", "uploaded", "done"]
+        }
+        Some(_) => &[],
+    };
+    if keys.len() != fields.len() || keys.iter().any(|key| !fields.contains_key(*key)) {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(value)
+}
+
+#[test]
+fn require_exact_acknowledgement() {
+    assert!(validate_reply(json!({}), Some("shutdown")).is_ok());
+    assert_eq!(
+        validate_reply(
+            json!({"done":1,"verified":2,"uploaded":0,"peers":1}),
+            Some("sample")
+        ),
+        Err(Error::Unconfirmed)
+    );
+    for bad in [
+        json!({"error":true}),
+        json!({"peers":0}),
+        json!({"error":"invalid","peers":0}),
+    ] {
+        assert_eq!(validate_reply(bad, Some("pause")), Err(Error::Unconfirmed));
+    }
+    assert_eq!(
+        validate_reply(json!({"error":"invalid"}), None),
+        Err(Error::Invalid)
+    );
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !self.retired {
+            self.abort();
+        }
+    }
+}
+
+struct Pending {
+    manifest: Manifest,
+    digest: [u8; 32],
+    worker: Worker,
+}
+
+/// Trusted launch configuration, supplied by the lab supervisor only.
+pub struct Rasterbar {
+    python: PathBuf,
+    script: PathBuf,
+    module: PathBuf,
+    pending: RefCell<Option<Pending>>,
+    epochs: HashMap<u64, (u64, Rc<Cell<bool>>)>,
+}
+
+fn parse<T>(value: Value, decode: impl FnOnce(Value) -> serde_json::Result<T>) -> Result<T> {
+    decode(value).map_err(|_| Error::Unconfirmed)
+}
+
+fn manifest(mut report: Value) -> Result<Manifest> {
+    let format = match (report["v1"].as_bool(), report["v2"].as_bool()) {
+        (Some(true), Some(true)) => Format::Hybrid,
+        (Some(true), Some(false)) => Format::V1,
+        (Some(false), Some(true)) => Format::V2,
+        _ => return Err(Error::Unconfirmed),
+    };
+    let files: Vec<(Vec<String>, u64)> = parse(report["files"].take(), serde_json::from_value)?;
+    if files.is_empty() || files.len() > 100_000 {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(Manifest {
+        id: parse(report["identity"].take(), serde_json::from_value)?,
+        format,
+        private: report["private"].as_bool().ok_or(Error::Unconfirmed)?,
+        files: files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (components, bytes))| File {
+                id: i as u32,
+                components,
+                bytes,
+            })
+            .collect(),
+        trackers: parse(report["trackers"].take(), serde_json::from_value)?,
+    })
+}
+
+impl Rasterbar {
+    pub fn new(python: PathBuf, script: PathBuf, module: PathBuf) -> Self {
+        Self {
+            python,
+            script,
+            module,
+            pending: RefCell::new(None),
+            epochs: HashMap::new(),
+        }
+    }
+
+    pub fn admitted_digest(&self) -> Option<[u8; 32]> {
+        self.pending.borrow().as_ref().map(|p| p.digest)
+    }
+
+    fn discard(&self) -> Result<()> {
+        if let Some(mut pending) = self.pending.borrow_mut().take() {
+            pending.worker.stop()?;
+        }
+        Ok(())
+    }
+
+    fn admit(&self, raw: &[u8], limits: &Limits, cancel: Option<&AtomicBool>) -> Result<Manifest> {
+        self.discard()?;
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Error::Cancelled);
+        }
+        if raw.is_empty()
+            || raw.len() > limits.metadata_bytes.min(MAX_INPUT)
+            || (cancel.is_some() && raw.len() > 4096)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut worker = Worker::start(self)?;
+        let mut report = worker.call(
+            json!({
+                "resolve": cancel.is_some(), "size": raw.len(),
+                "limits": {"metadata_bytes": limits.metadata_bytes, "pieces": limits.pieces,
+                    "files": limits.files, "path_bytes": limits.path_bytes,
+                    "payload_bytes": limits.payload_bytes}
+            }),
+            raw,
+            cancel,
+        )?;
+        let digest: [u8; 32] = parse(report["digest"].take(), serde_json::from_value)?;
+        if cancel.is_none() && digest != <[u8; 32]>::from(Sha256::digest(raw)) {
+            return Err(Error::Unconfirmed);
+        }
+        let manifest = manifest(report)?;
+        self.pending.replace(Some(Pending {
+            manifest: manifest.clone(),
+            digest,
+            worker,
+        }));
+        Ok(manifest)
+    }
+}
+
+impl Drop for Rasterbar {
+    fn drop(&mut self) {
+        let _ = self.discard();
+    }
+}
+
+fn selected(manifest: &Manifest, selection: &Selection) -> Result<u64> {
+    if manifest.id != selection.manifest || selection.files.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let mut ids = HashSet::new();
+    selection.files.iter().try_fold(0u64, |sum, &id| {
+        let file = manifest.files.get(id as usize).ok_or(Error::Invalid)?;
+        if !ids.insert(id) || file.id != id {
+            return Err(Error::Invalid);
+        }
+        sum.checked_add(file.bytes).ok_or(Error::Invalid)
+    })
+}
+
+impl BtBackend for Rasterbar {
+    fn capabilities(&self) -> Capabilities {
+        let formats = vec![Format::V1, Format::V2, Format::Hybrid];
+        Capabilities {
+            build: BUILD.into(),
+            features: vec!["explicit-lab-seed".into(), "process-owner".into()],
+            magnets: formats.clone(),
+            metainfo: formats,
+            transports: vec![Transport::Tcp],
+            private_isolation: false,
+            metadata_only: true,
+            selection: true,
+            recheck: true,
+            confined_storage: false,
+            versioned_resume: false,
+            independent_upload: false,
+            read_only_seed: false,
+        }
+    }
+
+    fn inspect(&self, torrent: &[u8], limits: &Limits) -> Result<Manifest> {
+        self.admit(torrent, limits, None)
+    }
+
+    fn resolve(
+        &mut self,
+        magnet: &str,
+        limits: &Limits,
+        discovery: Discovery,
+        cancel: &AtomicBool,
+    ) -> Result<Manifest> {
+        if discovery != Discovery::LabSeed {
+            self.discard()?;
+            return Err(Error::Blocked);
+        }
+        self.admit(magnet.as_bytes(), limits, Some(cancel))
+    }
+
+    fn prepare(
+        &mut self,
+        manifest: &Manifest,
+        selection: Selection,
+        grant: Grant<'_>,
+        policy: Policy,
+    ) -> Result<Box<dyn Session>> {
+        if policy.discovery != Discovery::LabSeed {
+            return Err(Error::Blocked);
+        }
+        if policy.transport != Transport::Tcp
+            || !matches!(policy.seed, Seed::Off)
+            || policy.upload_bytes_per_second.is_some()
+        {
+            return Err(Error::Unsupported);
+        }
+        if manifest.private {
+            return Err(Error::PrivateConflict);
+        }
+        if self
+            .epochs
+            .get(&grant.task)
+            .is_some_and(|(last, active)| active.get() || grant.epoch <= *last)
+        {
+            return Err(Error::Blocked);
+        }
+        let total = selected(manifest, &selection)?;
+        let slot = self.pending.get_mut();
+        if slot.as_ref().is_none_or(|p| p.manifest != *manifest) {
+            return Err(Error::Invalid);
+        }
+        let lock = claim(grant.staging_root, manifest)?;
+        let mut pending = slot.take().ok_or(Error::Invalid)?;
+        // Never import a resume blob. The candidate must check existing files from disk.
+        pending.worker.call(
+            json!({"op":"prepare", "root":grant.staging_root}),
+            &[],
+            None,
+        )?;
+        // Failed shutdown (including implicit drop) cannot release the task.
+        let active = Rc::new(Cell::new(true));
+        self.epochs
+            .insert(grant.task, (grant.epoch, active.clone()));
+        Ok(Box::new(Active {
+            worker: RefCell::new(pending.worker),
+            lock: Some(lock),
+            active,
+            epoch: grant.epoch,
+            manifest: pending.manifest,
+            selection,
+            total,
+            running: false,
+        }))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    if !root.is_absolute()
+        || root.to_str().is_none()
+        || !root.is_dir()
+        || root.canonicalize().map_err(|_| Error::Storage)? != root
+    {
+        return Err(Error::Storage);
+    }
+    let lock = fs::File::open(root).map_err(|_| Error::Storage)?;
+    lock.try_lock().map_err(|_| Error::Blocked)?;
+    // Only the supervisor can create or mutate the disposable tree.
+    let mut permitted = HashMap::new();
+    for file in &manifest.files {
+        let mut path = root.to_owned();
+        for part in &file.components {
+            path.push(part);
+            permitted.insert(path.clone(), None);
+        }
+        permitted.insert(path, Some(file.bytes));
+    }
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).map_err(|_| Error::Storage)? {
+            let path = entry.map_err(|_| Error::Storage)?.path();
+            let meta = path.symlink_metadata().map_err(|_| Error::Storage)?;
+            match permitted.get(&path) {
+                Some(None) if meta.is_dir() => dirs.push(path),
+                Some(Some(n)) if meta.is_file() && meta.nlink() == 1 && meta.len() <= *n => (),
+                _ => return Err(Error::Storage),
+            }
+        }
+    }
+    Ok(lock)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn claim(_: &Path, _: &Manifest) -> Result<fs::File> {
+    Err(Error::Unsupported)
+}
+
+struct Active {
+    // Drop the worker before releasing the storage claim, even on early return.
+    worker: RefCell<Worker>,
+    lock: Option<fs::File>,
+    active: Rc<Cell<bool>>,
+    epoch: u64,
+    manifest: Manifest,
+    selection: Selection,
+    total: u64,
+    running: bool,
+}
+
+impl Active {
+    fn paused(&self) -> Result<()> {
+        if self.running || self.lock.is_none() {
+            Err(Error::Blocked)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Session for Active {
+    fn select_paused(&mut self, selection: Selection) -> Result<()> {
+        self.paused()?;
+        self.total = selected(&self.manifest, &selection)?;
+        self.selection = selection;
+        Ok(())
+    }
+
+    fn run(&mut self, epoch: u64) -> Result<()> {
+        self.paused()?;
+        if epoch != self.epoch {
+            return Err(Error::Blocked);
+        }
+        self.worker.get_mut().call(
+            json!({"op":"run","identity":self.manifest.id,
+            "files":self.selection.files}),
+            &[],
+            None,
+        )?;
+        self.running = true;
+        Ok(())
+    }
+
+    fn sample(&self) -> Result<Sample> {
+        if self.lock.is_none() {
+            return Err(Error::Blocked);
+        }
+        let report = self.worker.borrow_mut().call(
+            json!({"op":"sample", "files":self.selection.files}),
+            &[],
+            None,
+        )?;
+        let verified_selected = report["verified"].as_u64().ok_or(Error::Unconfirmed)?;
+        if verified_selected > self.total || report["uploaded"] != 0 {
+            return Err(Error::Unconfirmed);
+        }
+        let state = if !self.running {
+            State::Paused
+        } else if report["done"] == true && verified_selected == self.total {
+            State::Verified
+        } else {
+            State::Running
+        };
+        Ok(Sample {
+            state,
+            verified_selected,
+            uploaded: 0,
+            seed_seconds: 0,
+            peers: parse(report["peers"].clone(), serde_json::from_value)?,
+        })
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        if self.lock.is_none() {
+            return Err(Error::Blocked);
+        }
+        if self.running {
+            self.worker
+                .get_mut()
+                .call(json!({"op":"pause"}), &[], None)?;
+            self.running = false;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> Result<Option<Resume>> {
+        self.paused()?;
+        Ok(None)
+    }
+
+    fn recheck(&mut self, cancel: &AtomicBool) -> Result<()> {
+        self.paused()?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        self.worker
+            .get_mut()
+            .call(json!({"op":"recheck"}), &[], Some(cancel))?;
+        Ok(())
+    }
+
+    fn seed_read_only(&mut self, _: &Path) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    fn stop_seed(&mut self) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        if self.lock.is_some() {
+            self.pause()?;
+            self.worker.get_mut().stop()?;
+            self.lock.take();
+            self.active.set(false);
+        }
+        Ok(())
+    }
+}

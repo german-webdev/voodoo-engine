@@ -1,0 +1,41 @@
+# Rust libtorrent trial
+
+[#31](https://github.com/german-webdev/voodoo-engine/issues/31) remains open. The [backend decision](BITTORRENT-DECISION.md) still gates integration. This is a lab-only implementation of [BtBackend and Session](../lab/src/bt.rs). No service, engine command, public API, package or release changes.
+
+## Ownership
+
+The [Rust owner](../lab/src/rasterbar.rs) starts one disposable [worker](../lab/bt_worker.py) for each inspection. The trusted supervisor supplies the interpreter, script and extension paths. The worker starts with isolated Python, disabled site initialization and no bytecode writes. It retains the bounded immutable admission object through prepare. Rust checks the digest of local bytes, caches an exact copy of the manifest and consumes the pending worker once. A later source invalidates the pending admission. Both metainfo and magnet use the [strict path and pinned extensions](BITTORRENT-STRICT.md). No native import happens during inspection.
+
+- Only explicit `LabSeed` authorization permits the one synthetic endpoint. Silent, unknown tracker, public discovery, private transfers, uTP, mixed transport, upload and seeding policies fail closed. No tracker URL becomes authority. Magnet resolution checks caller limits during metadata and proof acquisition. The Rust host owns the selection, accepted epoch per task and command order. A later epoch cannot acquire the task until the previous session confirms shutdown, even with a different grant. No implicit selection change while running.
+- The process boundary contains the CPython to C++ binding. Rust has no unsafe code or foreign handle. A bounded request queue and a single pump handle the two blocking pipe directions. The owner polls deadlines and cancellation. Unexpected frames, lost replies and worker failures stop the transaction. Forced process termination is a failed session. Only an acknowledged shutdown followed by successful process exit and a joined pump releases the claim normally.
+- On Linux the owner locks the staging directory and checks existing entries against the admitted file tree. It rejects links, unexpected entries and oversized files. Trials require a fresh, exclusive supervisor-owned directory with no external writers. This does not prevent adversarial replacement after admission. The adapter reports confined storage as unavailable.
+- Checkpoints return no blob. Never restore peers, paths or permissions from resume state. Each restart uses the original source and a fresh grant containing only the logical tree. The first v1 restart exposed an extra libtorrent part file from overlapping pieces. The supervisor now keeps all auxiliary files in the retired grant and restores the payload alone. The Rust owner still rejects unexpected files. The staged result must pass an independent full disk recheck and a successful shutdown before the harness accepts it. The lab has no publication operation.
+
+## Run
+
+Use Rust 1.94.1 and the locked workspace. Prepare the dependency cache first. The desktop suite runs the offline Rust tests without a native extension. For direct checks run
+
+```sh
+cargo test --frozen -p ve-lab --test rasterbar
+cargo build --frozen -p ve-lab --example bt_trial
+```
+
+On an Ubuntu 24.04 x86-64 ext4 test VM with Python 3.12, curl, iproute2, util-linux and strace, run `bash tools/bt-ubuntu.sh`. The [launcher](../tools/bt-ubuntu.sh) stages a checksum-pinned wheel before isolation. If strace is absent it extracts the distribution package to the temporary directory. Only creating a private network namespace and raising its loopback need privilege. It drops privileges, clears the environment, checks the [isolation controls](BITTORRENT-LAB.md#network-admission) and runs the full matrix. It refuses WSL for this target. The Ubuntu 24.04 CI job runs this sequence, including live synthetic traffic. A successful build or an offline test alone provides no transfer evidence.
+
+For an additional Ubuntu 22.04 WSL run with the pinned CPython 3.10 wheel and Linux executable use the original lab launcher with an explicit second argument
+
+```sh
+bash tools/bt-strict.sh target/bt15/wheel target/debug/examples/bt_trial
+```
+
+Never invoke the trial binary or worker on the host network. Omitting the binary runs the [original Python trial](BITTORRENT-STRICT.md). The [Rust driver](../lab/examples/bt_trial.rs) exercises the actual trait methods. The independent seed, observer and byte oracle require the same inventory and controls in both modes.
+
+## Evidence boundary
+
+The first Ubuntu CI run stopped during observer admission. A connected send lacked the expected address evidence. The single-threaded control client is now traced through close as well as connect. The observer correlates process, descriptor, protocol and destination, rejects reuse after close and checks endpoint or inode information when available.
+
+The next run reached the candidate but could not classify a connected send. For a TCP write showing only a local endpoint the observer now requires the source port from the independent seed. An inode-only write must match a traced TCP connect to the permitted endpoint. The observer still rejects explicit destination changes.
+
+The Rust trial passed the four controls on [Ubuntu 24.04 x86-64 ext4](https://github.com/german-webdev/voodoo-engine/actions/runs/52433462073/job/162198634164) at d0d2c74 and separately on Ubuntu 22.04 x86-64 under WSL. There were 30 correct initial transfers, ten restarts after truncation and 17 negative cases without payload. Every successful case checked stale epoch, duplicate selection, mutation while running, pause, empty checkpoint, pre-cancelled recheck, disk recheck and terminal shutdown. The multi-file cases also verified subset piece coverage at the seed and selected bytes on disk.
+
+Windows 11 x64 NTFS passed the offline Rust protocol tests. The Linux namespace and strace observer cannot serve as Windows evidence. Windows 10 and 11 still need disconnected targets with independent native observation. Neither Windows Server nor an ARM runner substitutes for x64 desktop Windows. Require the exact controls and transfer matrix on each target. Keep the remaining BT-01 through BT-10 and PERF-07 gates open. A pinned wheel and process teardown cannot establish complete native build provenance, distribution clearance, in-process FFI drain, mobile portability or resource qualification.

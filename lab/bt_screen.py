@@ -4,6 +4,7 @@ from hashlib import sha1, sha256
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 from struct import pack, unpack
 import subprocess
@@ -21,7 +22,23 @@ TRACE = ("%network,write,writev,sendfile,splice,vmsplice,io_uring_setup,io_uring
 WHEEL_MODULE = "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87"
 
 
-def observe(lines, peer):
+class ObservedListener:
+    def __init__(self, listener):
+        self.listener = listener
+        self.ports = set()
+
+    def accept(self):
+        conn, (host, port) = self.listener.accept()
+        require(host == "127.0.0.1", "unexpected peer address")
+        self.ports.add(port)
+        return conn, (host, port)
+
+
+def observe(lines, peer, accepted=()):
+    # -ff returns per-thread logs in arbitrary order. A TCP write can show
+    # only a socket inode on hosts without full endpoint diagnostics.
+    connected_ids = set()
+    written_ids = set()
     connected = False
     completed = False
     for line in lines:
@@ -30,6 +47,9 @@ def observe(lines, peer):
             require(peer and re.match(r'connect\(\d+<TCP:\[.+?\]>, \{sa_family=AF_INET, '
                     r'sin_port=htons\(19200\), sin_addr=inet_addr\("127.0.0.1"\)\}, 16\)', line),
                     "unexpected connect")
+            identity = re.match(r'connect\(\d+<TCP:\[([1-9]\d*)\]>', line)
+            if identity and (" = 0" in line or " = -1 EINPROGRESS" in line):
+                connected_ids.add(identity[1])
             connected = True
         elif call in ("write", "writev", "sendto", "sendmsg"):
             if call.startswith("write") and (re.match(r'writev?\(\d+</', line)
@@ -38,9 +58,19 @@ def observe(lines, peer):
             if (call in ("sendto", "sendmsg") and "<NETLINK:[" in line
                     and ("nl_pid=0," in line or "NULL, 0)" in line)):
                 continue
-            require(peer and re.match(r'\w+\(\d+<TCP:\[127.0.0.1:\d+->127.0.0.1:19200\]>', line)
-                    and (call != "sendto" or "NULL, 0)" in line)
-                    and (call != "sendmsg" or "msg_name=NULL" in line), "unexpected write: " + call)
+            identity = re.match(r'\w+\(\d+<TCP:\[([1-9]\d*)\]>', line)
+            if identity:
+                written_ids.add(identity[1])
+            explicit = re.match(r'\w+\(\d+<TCP:\[127\.0\.0\.1:\d+->127\.0\.0\.1:19200\]>', line)
+            local = re.match(r'\w+\(\d+<TCP:\[127\.0\.0\.1:(\d+)\]>', line)
+            if local:
+                require(int(local[1]) in accepted, "unobserved source port")
+            if not (peer and (explicit or identity or local)):
+                kind = next((name for name in ("TCP", "UDP", "NETLINK", "UNIX")
+                             if "<" + name + ":[" in line), "unknown")
+                raise ValueError("unexpected " + kind + " " + call)
+            require(call != "sendto" or "NULL, 0)" in line, "unexpected datagram target")
+            require(call != "sendmsg" or "msg_name=NULL" in line, "unexpected message target")
         elif call == "socket":
             require(re.match(r"socket\(AF_INET6?, SOCK_(STREAM|DGRAM)", line) or
                     "socket(AF_UNIX, SOCK_DGRAM" in line or
@@ -55,6 +85,7 @@ def observe(lines, peer):
             completed = True
         elif not line.startswith("--- "):
             raise ValueError("unclassified syscall: " + call)
+    require(written_ids <= connected_ids, "unobserved TCP inode")
     require(completed and connected == peer, "incomplete network evidence")
 
 
@@ -135,6 +166,8 @@ def serve(listener, done, top, files, events, wd):
 def process(command, wd, top, files, peer, *, server=serve, timeout=18):
     """Trace all threads. The seed and the trace are independent witnesses."""
     guard()
+    observer = shutil.which("strace")
+    require(observer and Path(observer).is_absolute(), "missing independent observer")
     with local(port=PORT) as listener, tempfile.TemporaryDirectory() as traces:
         listener.listen()
         listener.settimeout(.1)
@@ -143,15 +176,17 @@ def process(command, wd, top, files, peer, *, server=serve, timeout=18):
                    VE_PARENT_NET=os.environ["VE_PARENT_NET"])
         with ThreadPoolExecutor(1) as pool:
             result = pool.submit(subprocess.run, [
-                "timeout", "-k", "2", str(timeout), "strace", "-ff", "-yy", "-s", "0",
+                "timeout", "-k", "2", str(timeout), observer, "-ff", "-yy", "-s", "0",
                 "-o", str(Path(traces) / "trace"), "-e", "trace=" + TRACE, *command],
                 cwd=wd, env=env, stdout=subprocess.PIPE, text=True, check=True)
-            server(listener, result, top, files, events, wd)
+            witness = ObservedListener(listener)
+            server(witness, result, top, files, events, wd)
             answer = result.result().stdout.split()
         logs = [p.read_text().splitlines() for p in Path(traces).glob("trace.*")]
         require(logs and all(log and log[-1] == "+++ exited with 0 +++" for log in logs),
                 "incomplete thread trace")
-        observe((line for log in logs for line in log), peer)
+        require(bool(witness.ports) == peer, "missing independent connection evidence")
+        observe((line for log in logs for line in log), peer, witness.ports)
         return answer, events
 
 
