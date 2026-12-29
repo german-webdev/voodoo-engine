@@ -93,8 +93,8 @@ def observe(trace, allowed):
             peer = re.search(r'->([0-9.]+):(\d+)\]', line)
             connection = connected.get(descriptor)
             require(connection is not None and connection[0][0] == protocol, "unobserved socket")
-            addr, previous = connection
-            require(source.isdecimal() != previous.isdecimal() or previous == source,
+            addr, identities = connection
+            require(identities.setdefault(source.isdecimal(), source) == source,
                     "changed connected socket")
             if peer:
                 require(addr[2:] == (peer[1], int(peer[2])), "unexpected peer")
@@ -110,7 +110,7 @@ def observe(trace, allowed):
             require("= -1 ENETUNREACH" in line, "egress not blocked")
         elif operation == "connect":
             require(line.endswith(" = 0") or " = -1 EINPROGRESS" in line, "failed connect")
-            connected[descriptor] = addr, source
+            connected[descriptor] = addr, {source.isdecimal(): source}
         seen.add(addr)
     require(seen == allowed, "missing trace evidence")
 

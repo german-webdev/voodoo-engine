@@ -64,6 +64,7 @@ class Corpus(unittest.TestCase):
             for bad in (send.replace("71 ", "72 "), send.replace("UDP", "TCP"),
                         send.replace("84", "127.0.0.1:31000->127.0.0.1:53"),
                         send.replace("84", "127.0.0.1:31001"),
+                        send + send.replace("84", "85"),
                         "71 close(5<UDP:[84]>) = 0\n" + send, "71 dup2(7, 5) = 5\n" + send):
                 path.write_text(connect + bad)
                 with self.assertRaises(ValueError):
@@ -80,6 +81,12 @@ class Corpus(unittest.TestCase):
         observe_candidate([inode, connect, exit_ok], True)
         bound = write.replace("->127.0.0.1:19200", "")
         observe_candidate([connect, bound, exit_ok], True, {32100})
+        message = 'sendmsg(5<TCP:[127.0.0.1:32100]>, {msg_name=NULL, msg_iov=[]}, 0) = 1'
+        observe_candidate([connect, message, exit_ok], True, {32100})
+        for bad in (message.replace("NULL", "{sa_family=AF_INET}"),
+                    message.replace("32100", "32101")):
+            with self.assertRaises(ValueError):
+                observe_candidate([connect, bad, exit_ok], True, {32100})
         for bad in (bound, inode.replace("44", "45"), inode.replace("TCP", "UDP"),
                     'sendto(5<TCP:[44]>, "", 0, 0, {sa_family=AF_INET}, 16) = 0',
                     connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
