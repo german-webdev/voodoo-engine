@@ -36,6 +36,37 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_outage_requires_a_live_socket(self):
+        from bt_outage import connected
+        peer = Mock()
+        peer.recv.side_effect = [b"queued request", b"", ConnectionResetError()]
+        with patch("bt_outage.select", return_value=([peer], [], [])):
+            with self.assertRaisesRegex(ValueError, "already closed"):
+                connected(peer)
+            with self.assertRaises(ConnectionResetError):
+                connected(peer)
+        with patch("bt_outage.select", return_value=([], [], [])):
+            connected(peer)
+        self.assertEqual(peer.recv.call_count, 3)
+
+    def test_nonproductive_handshakes(self):
+        from bt_worker import Outage
+        clock = Outage()
+        def sample(t, peers=0, offered=False):
+            return clock.sample(t, False, peers, 0, 0, offered=offered)
+        self.assertEqual(sample(0), "none")
+        for t, delay in ((0, 2), (3, 4), (8, 8), (17, 16)):
+            sample(t)
+            self.assertFalse(clock.probe(t+delay-.01))
+            self.assertTrue(clock.probe(t+delay))
+            sample(t+delay, 1)
+        self.assertEqual(sample(34), "connect_failed")
+        self.assertEqual(sample(35, 1), "no_useful_pieces")
+        self.assertEqual(sample(36, 1, True), "connected_idle")
+        self.assertEqual(clock.sample(37, False, 1, 16, 0), "none")
+        self.assertEqual(clock.sample(38, False, 0, 16, 0), "none")
+        self.assertTrue(clock.probe(40))
+
     def test_outage_clocks(self):
         from bt_worker import Outage
         clock = Outage()

@@ -3,6 +3,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from hashlib import sha1, sha256
 from pathlib import Path
+from select import select
 from struct import unpack
 import tempfile
 from time import monotonic, sleep
@@ -55,11 +56,20 @@ class Witness(Listener):
             raise
 
 
-def interrupt(listener, topic, data, wd, done):
+def connected(sock):
+    # Drain queued requests before looking for FIN. A reset also fails the trial.
+    for _ in range(32):
+        if not select([sock], [], [], 0)[0]:
+            return
+        require(sock.recv(65536), "peer already closed")
+    raise ValueError("unbounded pending requests")
+
+
+def interrupt(listener, topic, data, wd, done, served):
     from bt_admission import frames
     offsets = set()
     with hello(listener, topic, False) as sock:
-        send(sock, b"\5"+b"\xff"*4+bytes(28))
+        send(sock, b"\5"+b"\xff"*32)
         send(sock, b"\1")
         for message in frames(sock, []):
             require(message[:1] not in (b"\1", b"\7"), "unexpected upload")
@@ -67,8 +77,12 @@ def interrupt(listener, topic, data, wd, done):
                 continue
             index, start, n = unpack("!III", message[1:])
             offset = index*P+start
-            require(offset not in offsets and offset < PREFIX and start < P and start%B == 0
-                    and n == B, "prefix request")
+            require(offset not in offsets and offset < len(data) and start < P and start%B == 0
+                    and n == B, "piece request")
+            # Let the native picker choose any 32 pieces. Withhold later requests.
+            if index not in served and len(served) == PREFIX//P:
+                continue
+            served.add(index)
             last_send = monotonic()
             send(sock, b"\7"+message[1:9]+data[offset:offset+n])
             offsets.add(offset)
@@ -79,6 +93,7 @@ def interrupt(listener, topic, data, wd, done):
         while not (wd/"prefix").exists():
             require(not done.done() and monotonic() < deadline, "missing prefix confirmation")
             sleep(.005)
+        connected(sock)
     start = monotonic()
     stalled = released = None
     retries = []
@@ -88,8 +103,9 @@ def interrupt(listener, topic, data, wd, done):
             require(stalled-last_send >= 30 and stalled-start < 31, "stall timing")
         if released is None and (wd/"released").exists():
             released = monotonic()-start
-            require((wd/"payload"/"ve-large.bin").read_bytes()[:PREFIX] == data[:PREFIX],
-                    "lost verified prefix")
+            on_disk = (wd/"payload"/"ve-large.bin").read_bytes()
+            require(all(on_disk[i*P:(i+1)*P] == data[i*P:(i+1)*P] for i in served),
+                    "lost verified pieces")
         listener.sock.settimeout(.05)
         try:
             conn, _ = listener.accept()
@@ -125,10 +141,10 @@ def trial(cmd, inputs, seed, kind):
                  for pair in ((19082, 19203), (19083, 19204), (19082, 19203))]
         allowed = set().union(*(dest for dest, _ in roles))
         done, events, jobs = Future(), [], []
-        requested, resumed, transferred = set(), [], []
+        served, requested, resumed, transferred = set(), set(), [], []
         listener = Witness(stack, 19203, wd, roles, 0, events)
         def outage():
-            retries = interrupt(listener, topic, large[name.encode()], wd, done)
+            retries = interrupt(listener, topic, large[name.encode()], wd, done, served)
             seed(listener, done, main, large, resumed, wd, "recheck", requested)
             return retries
         recovery = pool.submit(outage)
@@ -147,7 +163,7 @@ def trial(cmd, inputs, seed, kind):
             retries = recovery.result()
         require(events == [(port, event, 0) for port in (19082, 19083, 19082)
                            for event in (b"started", b"stopped")], "slot announce order")
-        require(requested == set(range(PREFIX//P, (64 << 20)//P))
+        require(len(served) == PREFIX//P and requested == set(range((64 << 20)//P))-served
                 and resumed.count("block")*B == (64 << 20)-PREFIX
                 and transferred.count("block")*B == 3*P, "recovery requests")
         require((wd/"payload"/name).read_bytes() == large[name.encode()] and

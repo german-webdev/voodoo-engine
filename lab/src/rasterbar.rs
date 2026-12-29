@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
-const BUILD: &str = "rasterbar-2.1.3/lab-worker-3";
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-4";
 type Result<T> = std::result::Result<T, Error>;
 
 struct Worker {
@@ -219,8 +219,11 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             if !value["done"].is_boolean()
                 || match value["stall"].as_str() {
                     Some("none") => false,
-                    Some("no_candidates" | "waiting_peers") => {
+                    Some("no_candidates" | "waiting_peers" | "connect_failed") => {
                         value["done"] == true || value["peers"] != 0
+                    }
+                    Some("connected_idle" | "no_useful_pieces") => {
+                        value["done"] == true || value["peers"] == 0
                     }
                     Some("after_progress") => value["done"] == true,
                     _ => true,
@@ -264,6 +267,17 @@ fn require_exact_acknowledgement() {
         let mut bad = idle.clone();
         bad[field] = value;
         assert_eq!(validate_reply(bad, Some("sample")), Err(Error::Unconfirmed));
+    }
+    for reason in ["connect_failed", "connected_idle", "no_useful_pieces"] {
+        let mut sample = idle.clone();
+        sample["stall"] = json!(reason);
+        for peers in [0, 1] {
+            sample["peers"] = json!(peers);
+            assert_eq!(
+                validate_reply(sample.clone(), Some("sample")).is_ok(),
+                (peers == 0) == (reason == "connect_failed")
+            );
+        }
     }
     for reason in ["after_progress", "waiting_peers"] {
         let mut sample = idle.clone();
@@ -975,6 +989,9 @@ impl Session for Active {
             }
             Some("none") => State::Running,
             Some("no_candidates") if self.running => State::Stalled(Stall::NoCandidates),
+            Some("connect_failed") if self.running => State::Stalled(Stall::ConnectFailed),
+            Some("connected_idle") if self.running => State::Stalled(Stall::ConnectedIdle),
+            Some("no_useful_pieces") if self.running => State::Stalled(Stall::NoUsefulPieces),
             Some("after_progress") if self.running => State::Stalled(Stall::AfterProgress),
             Some("waiting_peers") if self.running => State::WaitingPeers,
             _ => return Err(Error::Unconfirmed),

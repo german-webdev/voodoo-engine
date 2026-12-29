@@ -63,6 +63,11 @@ try {
             $outage = @($report -cmatch "^Outage lab $kind ms ([0-9]+ ){7}retries [0-9]+ passed$")
             if ($outage.Count -ne 1) { throw 'Incomplete outage trial' }
             $outage[0]
+            foreach ($case in 'unanswered', 'choked', 'empty') {
+                $idle = @($report -cmatch "^Idle lab $kind $case 30[0-9]{3} passed$")
+                if ($idle.Count -ne 1) { throw 'Incomplete idle peer trial' }
+                $idle[0]
+            }
             if (@($report -ceq "Tracker wait $kind passed").Count -ne 1) {
                 throw 'Incomplete tracker wait trial'
             }

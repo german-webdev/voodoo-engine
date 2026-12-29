@@ -73,6 +73,11 @@ for kind in v1 v2 hybrid; do
         pattern="^Outage lab $kind ms ([0-9]+ ){7}retries [0-9]+ passed$"
         test "$(grep -Ec "$pattern" "$work/results")" = 1
         grep -E "$pattern" "$work/results"
+        for scenario in unanswered choked empty; do
+            pattern="^Idle lab $kind $scenario 30[0-9]{3} passed$"
+            test "$(grep -Ec "$pattern" "$work/results")" = 1
+            grep -E "$pattern" "$work/results"
+        done
     fi
     test "$(grep -Fxc "Tracker wait $kind passed" "$work/results")" = 1
     test "$(grep -Fxc "Policy lab $kind upload-pause passed" "$work/results")" = 1

@@ -115,7 +115,7 @@ class Outage:
         self.last_block = self.last_piece = self.absent = None
         self.retry = self.attempt = 0
 
-    def sample(self, now, checking, peers, useful, verified):
+    def sample(self, now, checking, peers, useful, verified, *, offered=False):
         if checking:
             self.last_block = self.absent = None
             return "none"
@@ -130,18 +130,27 @@ class Outage:
         if peers:
             self.absent = None
         elif self.absent is None:
-            self.absent, self.retry = now, now+2
-        if self.useful and now-self.last_block >= 30:
+            self.absent = now
+            self.retry = now + self.delay()
+        if now-self.last_block >= 30:
             if self.absent is not None and now-self.absent >= 60:
                 return "waiting_peers"
-            return "after_progress"
+            if self.useful:
+                return "after_progress"
+            if not peers:
+                return "connect_failed"
+            return "connected_idle" if offered else "no_useful_pieces"
         return "none"
+
+    def delay(self):
+        # Only useful data resets the backoff. Handshakes can be short-lived.
+        return (2, 4, 8, 16, 30, 60)[min(self.attempt, 5)]
 
     def probe(self, now):
         if self.absent is None or now < self.retry:
             return False
-        self.retry = now+(4, 8, 16, 30, 60)[min(self.attempt, 4)]
         self.attempt += 1
+        self.retry = now + self.delay()
         return True
 
 
@@ -318,6 +327,7 @@ def serve(admitted):
                 wait_empty = type(route) is int and not layout.private and transport == "tcp"
                 outage = Outage() if wait_empty and rate is None and len(layout.files) == 1 else None
                 if outage is not None:
+                    session.apply_settings(dict(close_redundant_connections=False))
                     handle.set_flags(lt.torrent_flags.apply_ip_filter)
                     session.set_ip_filter(lt.ip_filter())
                 peer = source.start(handle.status().total_wanted_done, wait_empty=wait_empty)
@@ -388,9 +398,11 @@ def serve(admitted):
                     useful = handle.file_progress()[indices[0]]
                     # A reconnect attempt without a completed handshake is not a source.
                     pending = lt.peer_info.handshake | lt.peer_info.connecting
-                    peers = sum(not (p.flags & pending) for p in handle.get_peer_info())
+                    established = [p for p in handle.get_peer_info() if not (p.flags & pending)]
+                    peers = len(established)
                     stall = outage.sample(now, checking or paused, peers,
-                                          useful, progress[indices[0]])
+                                          useful, progress[indices[0]],
+                                          offered=any(p.num_pieces for p in established))
                     # connect_peer adds the endpoint to a native retry list. Evict
                     # the disconnected peer from this single-handle session until
                     # the next probe. The binding does not expose clear_peers.
