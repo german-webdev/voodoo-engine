@@ -4,6 +4,7 @@ from hashlib import sha1, sha256
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 from struct import pack, unpack
 import subprocess
@@ -135,6 +136,8 @@ def serve(listener, done, top, files, events, wd):
 def process(command, wd, top, files, peer, *, server=serve, timeout=18):
     """Trace all threads. The seed and the trace are independent witnesses."""
     guard()
+    observer = shutil.which("strace")
+    require(observer and Path(observer).is_absolute(), "missing independent observer")
     with local(port=PORT) as listener, tempfile.TemporaryDirectory() as traces:
         listener.listen()
         listener.settimeout(.1)
@@ -143,7 +146,7 @@ def process(command, wd, top, files, peer, *, server=serve, timeout=18):
                    VE_PARENT_NET=os.environ["VE_PARENT_NET"])
         with ThreadPoolExecutor(1) as pool:
             result = pool.submit(subprocess.run, [
-                "timeout", "-k", "2", str(timeout), "strace", "-ff", "-yy", "-s", "0",
+                "timeout", "-k", "2", str(timeout), observer, "-ff", "-yy", "-s", "0",
                 "-o", str(Path(traces) / "trace"), "-e", "trace=" + TRACE, *command],
                 cwd=wd, env=env, stdout=subprocess.PIPE, text=True, check=True)
             server(listener, result, top, files, events, wd)

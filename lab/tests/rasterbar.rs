@@ -181,7 +181,10 @@ fn reject_untrusted_existing_entries() {
     std::fs::create_dir(&root).unwrap();
     let foreign = tmp.path().join("foreign");
     std::fs::write(&foreign, b"z").unwrap();
-    let mut rejected = || {
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = tmp.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir(&invalid).unwrap();
+    let mut rejected = |root: &Path| {
         assert!(matches!(
             b.prepare(
                 &m,
@@ -192,7 +195,7 @@ fn reject_untrusted_existing_entries() {
                 Grant {
                     task: 1,
                     epoch: 1,
-                    staging_root: &root,
+                    staging_root: root,
                     resume: None
                 },
                 policy()
@@ -200,14 +203,16 @@ fn reject_untrusted_existing_entries() {
             Err(Error::Storage)
         ));
     };
+    rejected(&invalid);
+    rejected(&foreign);
     let path = root.join("x");
     std::fs::hard_link(&foreign, &path).unwrap();
-    rejected();
+    rejected(&root);
     std::fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&foreign, &path).unwrap();
-    rejected();
+    rejected(&root);
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, b"zz").unwrap();
-    rejected();
+    rejected(&root);
     assert_eq!(std::fs::read(&foreign).unwrap(), b"z");
 }

@@ -52,6 +52,23 @@ class Corpus(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             observe(path, allowed)
 
+    def test_connected_socket_lifetime(self):
+        connect = ('71 connect(5<UDP:[127.0.0.1:31000]>, {sa_family=AF_INET, '
+                   'sin_port=htons(19201), sin_addr=inet_addr("127.0.0.1")}, 16) = 0\n')
+        send = '71 sendto(5<UDP:[84]>, "", 20, 0, NULL, 0) = 20\n'
+        allowed = {("UDP", "connect", "127.0.0.1", 19201)}
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "trace"
+            path.write_text(connect + send)
+            observe(path, allowed)
+            for bad in (send.replace("71 ", "72 "), send.replace("UDP", "TCP"),
+                        send.replace("84", "127.0.0.1:31000->127.0.0.1:53"),
+                        send.replace("84", "127.0.0.1:31001"),
+                        "71 close(5<UDP:[84]>) = 0\n" + send, "71 dup2(7, 5) = 5\n" + send):
+                path.write_text(connect + bad)
+                with self.assertRaises(ValueError):
+                    observe(path, allowed)
+
     def test_candidate_observer(self):
         connect = ('connect(5<TCP:[44]>, {sa_family=AF_INET, sin_port=htons(19200), '
                    'sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS')

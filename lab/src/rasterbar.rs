@@ -4,12 +4,13 @@
 use crate::bt::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -88,6 +89,7 @@ impl Worker {
         if self.retired {
             return Err(Error::Unconfirmed);
         }
+        let op = msg["op"].as_str();
         let mut bytes = msg.to_string().into_bytes();
         if bytes.len() >= 1 << 20 || body.len() > MAX_INPUT {
             return Err(Error::Invalid);
@@ -106,17 +108,13 @@ impl Worker {
                 return Err(Error::Cancelled);
             }
             match self.replies.recv_timeout(TICK) {
-                Ok(value) => match value.get("error").and_then(Value::as_str) {
-                    None => return Ok(value),
-                    Some(code) => {
+                Ok(value) => {
+                    let result = validate_reply(value, op);
+                    if result.is_err() {
                         self.wait_exit()?;
-                        return Err(match code {
-                            "invalid" => Error::Invalid,
-                            "cancelled" => Error::Cancelled,
-                            _ => Error::Unconfirmed,
-                        });
                     }
-                },
+                    return result;
+                }
                 Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
                 _ => {
                     self.abort();
@@ -162,6 +160,62 @@ impl Worker {
     }
 }
 
+fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
+    let fields = value.as_object().ok_or(Error::Unconfirmed)?;
+    if fields.contains_key("error") {
+        return Err(match (fields.len(), value["error"].as_str()) {
+            (1, Some("invalid")) => Error::Invalid,
+            (1, Some("cancelled")) => Error::Cancelled,
+            _ => Error::Unconfirmed,
+        });
+    }
+    let keys: &[&str] = match op {
+        None => &[
+            "identity", "digest", "v1", "v2", "private", "files", "trackers",
+        ],
+        Some("sample") => {
+            if !value["done"].is_boolean()
+                || value["verified"].as_u64().is_none()
+                || value["uploaded"] != 0
+                || value["peers"]
+                    .as_u64()
+                    .is_none_or(|n| u32::try_from(n).is_err())
+            {
+                return Err(Error::Unconfirmed);
+            }
+            &["verified", "peers", "uploaded", "done"]
+        }
+        Some(_) => &[],
+    };
+    if keys.len() != fields.len() || keys.iter().any(|key| !fields.contains_key(*key)) {
+        return Err(Error::Unconfirmed);
+    }
+    Ok(value)
+}
+
+#[test]
+fn require_exact_acknowledgement() {
+    assert!(validate_reply(json!({}), Some("shutdown")).is_ok());
+    assert_eq!(
+        validate_reply(
+            json!({"done":1,"verified":2,"uploaded":0,"peers":1}),
+            Some("sample")
+        ),
+        Err(Error::Unconfirmed)
+    );
+    for bad in [
+        json!({"error":true}),
+        json!({"peers":0}),
+        json!({"error":"invalid","peers":0}),
+    ] {
+        assert_eq!(validate_reply(bad, Some("pause")), Err(Error::Unconfirmed));
+    }
+    assert_eq!(
+        validate_reply(json!({"error":"invalid"}), None),
+        Err(Error::Invalid)
+    );
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if !self.retired {
@@ -182,7 +236,7 @@ pub struct Rasterbar {
     script: PathBuf,
     module: PathBuf,
     pending: RefCell<Option<Pending>>,
-    epochs: HashMap<u64, u64>,
+    epochs: HashMap<u64, (u64, Rc<Cell<bool>>)>,
 }
 
 fn parse<T>(value: Value, decode: impl FnOnce(Value) -> serde_json::Result<T>) -> Result<T> {
@@ -355,7 +409,7 @@ impl BtBackend for Rasterbar {
         if self
             .epochs
             .get(&grant.task)
-            .is_some_and(|last| grant.epoch <= *last)
+            .is_some_and(|(last, active)| active.get() || grant.epoch <= *last)
         {
             return Err(Error::Blocked);
         }
@@ -372,10 +426,14 @@ impl BtBackend for Rasterbar {
             &[],
             None,
         )?;
-        self.epochs.insert(grant.task, grant.epoch);
+        // Failed shutdown (including implicit drop) cannot release the task.
+        let active = Rc::new(Cell::new(true));
+        self.epochs
+            .insert(grant.task, (grant.epoch, active.clone()));
         Ok(Box::new(Active {
             worker: RefCell::new(pending.worker),
             lock: Some(lock),
+            active,
             epoch: grant.epoch,
             manifest: pending.manifest,
             selection,
@@ -388,7 +446,11 @@ impl BtBackend for Rasterbar {
 #[cfg(target_os = "linux")]
 fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
     use std::os::unix::fs::MetadataExt;
-    if !root.is_absolute() || root.canonicalize().map_err(|_| Error::Storage)? != root {
+    if !root.is_absolute()
+        || root.to_str().is_none()
+        || !root.is_dir()
+        || root.canonicalize().map_err(|_| Error::Storage)? != root
+    {
         return Err(Error::Storage);
     }
     let lock = fs::File::open(root).map_err(|_| Error::Storage)?;
@@ -427,6 +489,7 @@ struct Active {
     // Drop the worker before releasing the storage claim, even on early return.
     worker: RefCell<Worker>,
     lock: Option<fs::File>,
+    active: Rc<Cell<bool>>,
     epoch: u64,
     manifest: Manifest,
     selection: Selection,
@@ -537,6 +600,7 @@ impl Session for Active {
             self.pause()?;
             self.worker.get_mut().stop()?;
             self.lock.take();
+            self.active.set(false);
         }
         Ok(())
     }

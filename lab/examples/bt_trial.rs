@@ -89,6 +89,32 @@ fn trial() -> Result<(), Error> {
         grant,
         policy,
     )?;
+    if !raw.starts_with(b"magnet:") {
+        let next = backend.inspect(&raw, &limits)?;
+        let other = tempfile::tempdir_in(".").map_err(|_| Error::Storage)?;
+        let other = other.path().canonicalize().map_err(|_| Error::Storage)?;
+        for (task, staging_root) in [(1, &other), (2, &root)] {
+            assert!(matches!(
+                backend.prepare(
+                    &next,
+                    choose(all.clone()),
+                    Grant {
+                        task,
+                        epoch: 2,
+                        staging_root,
+                        resume: None
+                    },
+                    Policy {
+                        discovery: Discovery::LabSeed,
+                        transport: Transport::Tcp,
+                        seed: Seed::Off,
+                        upload_bytes_per_second: None
+                    }
+                ),
+                Err(Error::Blocked)
+            ));
+        }
+    }
     assert!(matches!(session.run(0), Err(Error::Blocked)));
     assert!(matches!(
         session.select_paused(choose(vec![0, 0])),
