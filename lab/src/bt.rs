@@ -170,6 +170,8 @@ pub enum State {
     Paused,
     Checking,
     Stalled(Stall),
+    /// Drain the active grant before another task can take its slot.
+    WaitingPeers,
     Verified,
     Seeding,
     SeedStopped(Stop),
@@ -177,6 +179,7 @@ pub enum State {
 
 pub enum Stall {
     NoCandidates,
+    AfterProgress,
 }
 
 pub enum Stop {

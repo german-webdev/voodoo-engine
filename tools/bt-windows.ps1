@@ -53,12 +53,16 @@ try {
         Invoke-TrialPython 'observer' 'lab/test_bt.py'
         Invoke-TrialPython 'strict' 'lab/test_bt_strict.py'
         $env:VE_BT_GUEST = 'isolated'
+        $env:VE_BT_OUTAGE = '1'
         Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
         $report = Get-Content -LiteralPath .\admission.out
         if (@($report -match '^Consent lab 120 seconds passed$').Count -ne 1) {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
+            $outage = @($report -cmatch "^Outage lab $kind ms ([0-9]+ ){7}retries [0-9]+ passed$")
+            if ($outage.Count -ne 1) { throw 'Incomplete outage trial' }
+            $outage[0]
             if (@($report -ceq "Tracker wait $kind passed").Count -ne 1) {
                 throw 'Incomplete tracker wait trial'
             }

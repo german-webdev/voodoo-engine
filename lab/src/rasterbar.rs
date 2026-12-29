@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
-const BUILD: &str = "rasterbar-2.1.3/lab-worker-2";
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-3";
 type Result<T> = std::result::Result<T, Error>;
 
 struct Worker {
@@ -217,9 +217,14 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
         }
         Some("sample") => {
             if !value["done"].is_boolean()
-                || !value["no_candidates"].is_boolean()
-                || (value["no_candidates"] == true
-                    && (value["done"] == true || value["peers"] != 0))
+                || match value["stall"].as_str() {
+                    Some("none") => false,
+                    Some("no_candidates" | "waiting_peers") => {
+                        value["done"] == true || value["peers"] != 0
+                    }
+                    Some("after_progress") => value["done"] == true,
+                    _ => true,
+                }
                 || value["verified"].as_u64().is_none()
                 || value["uploaded"].as_u64().is_none()
                 || value["peers"]
@@ -228,7 +233,7 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             {
                 return Err(Error::Unconfirmed);
             }
-            &["verified", "peers", "uploaded", "done", "no_candidates"]
+            &["verified", "peers", "uploaded", "done", "stall"]
         }
         Some(_) => &[],
     };
@@ -243,21 +248,39 @@ fn require_exact_acknowledgement() {
     assert!(validate_reply(json!({}), Some("shutdown")).is_ok());
     assert_eq!(
         validate_reply(
-            json!({"done":1,"verified":2,"uploaded":0,"peers":1,"no_candidates":false}),
+            json!({"done":1,"verified":2,"uploaded":0,"peers":1,"stall":"none"}),
             Some("sample")
         ),
         Err(Error::Unconfirmed)
     );
-    let idle = json!({"done":false,"verified":0,"uploaded":0,"peers":0,"no_candidates":true});
+    let idle = json!({"done":false,"verified":0,"uploaded":0,"peers":0,"stall":"no_candidates"});
     assert!(validate_reply(idle.clone(), Some("sample")).is_ok());
     for (field, value) in [
         ("done", json!(true)),
         ("peers", json!(1)),
-        ("no_candidates", json!(1)),
+        ("stall", json!(1)),
+        ("stall", json!("unknown")),
     ] {
         let mut bad = idle.clone();
         bad[field] = value;
         assert_eq!(validate_reply(bad, Some("sample")), Err(Error::Unconfirmed));
+    }
+    for reason in ["after_progress", "waiting_peers"] {
+        let mut sample = idle.clone();
+        sample["stall"] = json!(reason);
+        sample["verified"] = json!(8 << 20);
+        assert!(validate_reply(sample.clone(), Some("sample")).is_ok());
+        sample["done"] = json!(true);
+        assert_eq!(
+            validate_reply(sample.clone(), Some("sample")),
+            Err(Error::Unconfirmed)
+        );
+        sample["done"] = json!(false);
+        sample["peers"] = json!(1);
+        assert_eq!(
+            validate_reply(sample, Some("sample")).is_ok(),
+            reason == "after_progress"
+        );
     }
     for bad in [
         json!({"error":true}),
@@ -945,20 +968,16 @@ impl Session for Active {
         if verified_selected > self.total || (!self.can_upload && uploaded != 0) {
             return Err(Error::Unconfirmed);
         }
-        let no_candidates = report["no_candidates"]
-            .as_bool()
-            .ok_or(Error::Unconfirmed)?;
-        let state = if no_candidates {
-            if !self.running {
-                return Err(Error::Unconfirmed);
+        let state = match report["stall"].as_str() {
+            Some("none") if !self.running => State::Paused,
+            Some("none") if report["done"] == true && verified_selected == self.total => {
+                State::Verified
             }
-            State::Stalled(Stall::NoCandidates)
-        } else if !self.running {
-            State::Paused
-        } else if report["done"] == true && verified_selected == self.total {
-            State::Verified
-        } else {
-            State::Running
+            Some("none") => State::Running,
+            Some("no_candidates") if self.running => State::Stalled(Stall::NoCandidates),
+            Some("after_progress") if self.running => State::Stalled(Stall::AfterProgress),
+            Some("waiting_peers") if self.running => State::WaitingPeers,
+            _ => return Err(Error::Unconfirmed),
         };
         Ok(Sample {
             state,
