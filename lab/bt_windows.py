@@ -63,18 +63,34 @@ def failure(stderr):
                "Unexpected IP activity", "Missing IPv6 destination", "Unexpected listener",
                "Multiple listeners", "Unapproved listener", "Unmatched refusal",
                "Missing socket creation", "Incomplete process trace", "Incomplete pair",
-               "Missing probe")
+               "Missing probe", "Unexpected worker parent")
     return next((reason for reason in reasons if reason.encode() in stderr), "ETW reader failed")
 
 
-def observe(records, allowed, negative, workers):
+def observe(records, allowed, negative, workers, roles=None):
     """Require matching process lifetimes, socket attempts and kernel traffic."""
-    expected = {(proto, host, port) for proto, _, host, port in allowed}
     require(records["children"] == workers and records["exits"] == workers + 1,
             "missing process evidence")
     require(records["refused"] == (len(allowed) if negative else 0), "refusal mismatch")
+    if roles is None:
+        targets(records["attempts"], records["traffic"], allowed, negative)
+        return
+    require(not negative and len(roles) == workers and set().union(*roles) == allowed,
+            "worker policy")
+    # Keep launch order even when the OS assigns non-monotonic process IDs.
+    groups = [([], []) for _ in range(workers+1)]
+    for column, key in enumerate(("attempts", "traffic")):
+        for a, b, c, role in records[key]:
+            require(type(role) is int and 0 <= role <= workers, "unknown worker")
+            groups[role][column].append((a, b, c))
+    for (attempts, traffic), role in zip(groups, [set(), *roles], strict=True):
+        targets(attempts, traffic, role, False)
+
+
+def targets(operations, traffic, allowed, negative):
+    expected = {(proto, host, port) for proto, _, host, port in allowed}
     attempts = set()
-    for op, protocol, raw in records["attempts"]:
+    for op, protocol, raw in operations:
         address = bytes.fromhex(raw)
         port = int.from_bytes(address[2:4], "big")
         if address[:2] == b"\x17\x00":
@@ -89,7 +105,7 @@ def observe(records, allowed, negative, workers):
         operation = "sendto" if op in (1007, 1013) else "connect"
         attempts.add((proto, operation, host, port))
     packets = set()
-    for event, ip, port in records["traffic"]:
+    for event, ip, port in traffic:
         if event in (26, 28, 58):
             require(type(ip) is str and ip == "::1", "unexpected IPv6 traffic")
             host = ip
@@ -127,7 +143,7 @@ def stop(name, logman):
 
 
 @contextmanager
-def trace(allowed, negative=False, workers=0):
+def trace(allowed, negative=False, workers=0, roles=None):
     """Start an ephemeral session before the client and drain it after exit."""
     guard()
     system = Path(os.environ["SystemRoot"]) / "System32"
@@ -156,12 +172,13 @@ def trace(allowed, negative=False, workers=0):
                                  reader.read_text(encoding="utf-8")],
                                 env=dict(os.environ, VE_ETL=str(path), VE_CLIENT=str(client[0]),
                                          VE_SUPERVISOR=str(os.getpid()),
+                                         VE_SCOPE="workers" if roles is not None else "",
                                          VE_UTP="probe" if ("UDP", "sendto", "127.0.0.1", 19203)
                                          in allowed else ""),
                                 capture_output=True, timeout=300)
         if result.returncode:
             raise ValueError(failure(result.stderr))
-        observe(json.loads(result.stdout), allowed, negative, workers)
+        observe(json.loads(result.stdout), allowed, negative, workers, roles)
 
 
 def run(command, cwd, client, timeout):
