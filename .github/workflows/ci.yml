@@ -78,9 +78,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
       - run: cargo fetch --locked
-      - run: python3 tools/desktop.py
       - name: Exercise the Rust BT-11 adapter in a disposable network namespace
         run: bash tools/bt-ubuntu.sh
+      - run: python3 tools/desktop.py
       - run: bash tools/isolated.sh
       - name: Verify the installed CLI from a clean terminal
         env:

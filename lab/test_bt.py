@@ -76,7 +76,11 @@ class Corpus(unittest.TestCase):
         exit_ok = "+++ exited with 0 +++"
         observe_candidate([exit_ok], False)
         observe_candidate([connect, write, exit_ok], True)
-        for bad in (connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
+        inode = 'writev(5<TCP:[44]>, [], 1) = 1'
+        observe_candidate([inode, connect, exit_ok], True)
+        for bad in (inode.replace("44", "45"), inode.replace("TCP", "UDP"),
+                    'sendto(5<TCP:[44]>, "", 0, 0, {sa_family=AF_INET}, 16) = 0',
+                    connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
                     write.replace("19200", "53"), write.replace("TCP", "UDP"),
                     'sendmsg(5<UDP:[44]>, {msg_name=NULL}, 0) = 1',
                     'sendto(5<UNIX:[44]>, "", 0, 0, NULL, 0) = 0',

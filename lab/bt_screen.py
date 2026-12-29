@@ -23,6 +23,10 @@ WHEEL_MODULE = "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87
 
 
 def observe(lines, peer):
+    # -ff returns per-thread logs in arbitrary order. A TCP write can show
+    # only a socket inode on hosts without full endpoint diagnostics.
+    connected_ids = set()
+    written_ids = set()
     connected = False
     completed = False
     for line in lines:
@@ -31,6 +35,9 @@ def observe(lines, peer):
             require(peer and re.match(r'connect\(\d+<TCP:\[.+?\]>, \{sa_family=AF_INET, '
                     r'sin_port=htons\(19200\), sin_addr=inet_addr\("127.0.0.1"\)\}, 16\)', line),
                     "unexpected connect")
+            identity = re.match(r'connect\(\d+<TCP:\[([1-9]\d*)\]>', line)
+            if identity and (" = 0" in line or " = -1 EINPROGRESS" in line):
+                connected_ids.add(identity[1])
             connected = True
         elif call in ("write", "writev", "sendto", "sendmsg"):
             if call.startswith("write") and (re.match(r'writev?\(\d+</', line)
@@ -39,7 +46,11 @@ def observe(lines, peer):
             if (call in ("sendto", "sendmsg") and "<NETLINK:[" in line
                     and ("nl_pid=0," in line or "NULL, 0)" in line)):
                 continue
-            require(peer and re.match(r'\w+\(\d+<TCP:\[127.0.0.1:\d+->127.0.0.1:19200\]>', line)
+            identity = re.match(r'\w+\(\d+<TCP:\[([1-9]\d*)\]>', line)
+            if identity:
+                written_ids.add(identity[1])
+            explicit = re.match(r'\w+\(\d+<TCP:\[127.0.0.1:\d+->127.0.0.1:19200\]>', line)
+            require(peer and (explicit or identity)
                     and (call != "sendto" or "NULL, 0)" in line)
                     and (call != "sendmsg" or "msg_name=NULL" in line), "unexpected write: " + call)
         elif call == "socket":
@@ -56,6 +67,7 @@ def observe(lines, peer):
             completed = True
         elif not line.startswith("--- "):
             raise ValueError("unclassified syscall: " + call)
+    require(written_ids <= connected_ids, "unobserved TCP inode")
     require(completed and connected == peer, "incomplete network evidence")
 
 

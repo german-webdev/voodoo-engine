@@ -33,6 +33,8 @@ if ! sudo -- /usr/bin/unshare --net /bin/sh -ec '
 ' bt-trial "$(id -u)" "$(id -g)" "$work" "$(readlink /proc/self/ns/net)" >"$work/results" 2>"$work/diagnostics"; then
     echo "Live BT trial failed"
     grep -E '^(Error: [A-Za-z]+|ValueError: [A-Za-z -]+|AssertionError)$' "$work/diagnostics" || true
+    grep -E '^ValueError: (unexpected write|unclassified syscall): [a-z0-9_]+$' "$work/diagnostics" || true
+    grep -Eo '^[a-zA-Z]+(Error|Exception):' "$work/diagnostics" | sort -u || true
     grep -Ec ' observed .* destinations$' "$work/results" || true
     grep -Ec 'complete [0-9]+ blocks' "$work/results" || true
     exit 1
