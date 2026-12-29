@@ -59,6 +59,9 @@ try {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
+            if (@($report -ceq "Policy lab $kind upload-pause passed").Count -ne 1) {
+                throw 'Incomplete upload pause trial'
+            }
             if (@($report -eq "Concurrent lab $kind passed").Count -ne 1) {
                 throw 'Incomplete overlap trial'
             }
@@ -66,7 +69,7 @@ try {
         if (@($report -match '^Read-only lab .* passed$').Count -ne 16) {
             throw 'Incomplete read-only trial'
         }
-        if (@($report -match '^Policy lab .* passed$').Count -ne 12) {
+        if (@($report -match '^Policy lab .* passed$').Count -ne 15) {
             throw 'Incomplete policy trial'
         }
         if (@($report -match '^verified discovery ').Count -ne 28) {
@@ -87,7 +90,7 @@ try {
     Assert-DisconnectedGuest
     'Privacy lab passed 120 seconds of silence and 3 concurrent transfers'
     'Read-only lab passed 16 seed trials'
-    'Policy lab passed 12 upload, PEX and private tracker trials'
+    'Policy lab passed 15 upload, PEX and private tracker trials'
     'Discovery lab passed 28 tracker, DHT, privacy and transport trials'
     'BT-02 lab passed 7 delayed selections after restart'
     'BT-01 lab passed 40 local and 40 HTTPS inputs'

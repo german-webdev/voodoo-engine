@@ -199,6 +199,22 @@ def serve(admitted):
         handle.resume()
         connect(peer)
 
+    def restore_upload():
+        # This fresh handle has no peer list, tracker or payload slots. Check
+        # staging before granting a new slot, even on an immediate resume.
+        nonlocal uploading
+        session.pop_alerts()
+        handle.force_recheck()
+        handle.resume()
+        wait_alert(session, lt.torrent_checked_alert, "resume check timeout")
+        pause_and_flush(lt, session, handle)
+        status = handle.status()
+        check(status.state not in (status.checking_files, status.checking_resume_data) and
+              not status.num_peers and not handle.have_piece(last), "resume reservation")
+        if status.num_pieces < last:
+            uploading = True
+            apply_selection()
+
     def connect(peer):
         if peer is None:
             return
@@ -209,6 +225,7 @@ def serve(admitted):
             handle.connect_peer(peer)
 
     peer = None
+    resume_upload = False
     running = False
     retry = 0
     wanted = []
@@ -256,6 +273,9 @@ def serve(admitted):
                 wanted = msg["files"]
                 identity = bytes(msg["identity"])
                 apply_selection()
+                if resume_upload:
+                    restore_upload()
+                    resume_upload = False
                 peer = source.start(handle.status().total_wanted_done)
                 handle.resume()
                 connect(peer)
@@ -309,6 +329,7 @@ def serve(admitted):
                 check(running, "not running")
                 pause()
                 downloaded = handle.status().total_wanted_done
+                resume_upload = uploading
                 if source.private_pair or uploading:
                     # Even a failed started event on resume may select another tracker.
                     # Never reactivate an old peer list or a previous upload grant.
