@@ -27,7 +27,11 @@ cmp "$out/first.so" "$out/second.so"
 readelf -d "$out/first.so"
 ```
 
-The required module digest is `ead69db4cdadd4d963e6c70875c7111655e91233ba59b0d2bccb697dd4b6d66e`. The supervisor and worker check it independently for `libtorrent.so`. Keep the old wheel name and digest separate. Reject any other module. To run the live gate use `bash tools/bt-ubuntu.sh` on native Ubuntu 24.04 x86-64 ext4. It builds once and requires that digest before the disconnected trial can start. Do not import the module to test it on a connected host. Use `bash tools/bt-ubuntu.sh --outage` to include all three [long peer interruptions](BITTORRENT-RUST.md#losing-a-live-peer) and nine [initial stalls](BITTORRENT-RUST.md#initial-stalls) after the standard suite.
+The required module digest is `ead69db4cdadd4d963e6c70875c7111655e91233ba59b0d2bccb697dd4b6d66e`. The supervisor and worker check it independently for `libtorrent.so`. Keep the old wheel name and digest separate. Reject any other module. To run the live gate use `bash tools/bt-ubuntu.sh` on native Ubuntu 24.04 x86-64 ext4. It builds once and requires that digest before the disconnected trial can start. Do not import the module to test it on a connected host. Use `bash tools/bt-ubuntu.sh --outage` to include three [long peer interruptions](BITTORRENT-RUST.md#losing-a-live-peer), three manual pauses and nine [initial stalls](BITTORRENT-RUST.md#initial-stalls) after the standard suite.
+
+### Storage pressure
+
+For the three additional [full-volume interruptions](BITTORRENT-RUST.md#pausing-during-an-outage), provision a separate disposable ext4 loop mount inside a disconnected guest. Use a fresh 160 MiB image, label `VE31`, zero reserved blocks and mount options `nodev,nosuid,noexec`. Give the unprivileged test account an empty directory named `ve-scratch` directly below that mount. Supply its absolute path as `VE_BT_SCRATCH` when running `bash tools/bt-ubuntu.sh --outage`. Keep temporary files, traces and the second task on another device. The trial deliberately exhausts the small filesystem. Unmount it after the trial. A run without this volume provides no disk pressure evidence.
 
 ## Build and evidence limits
 

@@ -1,12 +1,18 @@
 //! A single acquisition slot. Reuse staging only after the previous worker has exited.
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ve_lab::{bt::*, rasterbar::Rasterbar};
 
 const PREFIX: u64 = 8 << 20;
+
+pub enum Case {
+    Loss,
+    Pause,
+    Disk(PathBuf),
+}
 
 fn acquire(
     backend: &mut Rasterbar,
@@ -14,13 +20,18 @@ fn acquire(
     raw: &[u8],
     task: u64,
     epoch: u64,
+    case: &Case,
 ) -> Result<Box<dyn Session>, Error> {
     let manifest = backend.inspect(raw, limits)?;
     if manifest.private || manifest.files.len() != 1 {
         return Err(Error::Invalid);
     }
-    let dir = if task == 1 { "payload" } else { "other" };
     let cwd = std::env::current_dir().map_err(|_| Error::Storage)?;
+    let dir = match (task, case) {
+        (1, Case::Disk(dir)) => dir.clone(),
+        (1, _) => cwd.join("payload"),
+        _ => cwd.join("other"),
+    };
     backend.prepare(
         &manifest,
         Selection {
@@ -30,7 +41,7 @@ fn acquire(
         Grant {
             task,
             epoch,
-            staging_root: &cwd.join(dir),
+            staging_root: &dir,
             resume: None,
         },
         Policy {
@@ -70,7 +81,7 @@ fn finish(mut session: Box<dyn Session>, previous: u64) -> Result<Instant, Error
 }
 
 pub fn idle(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(), Error> {
-    let mut slot = acquire(backend, limits, input, 1, 1)?;
+    let mut slot = acquire(backend, limits, input, 1, 1, &Case::Loss)?;
     let start = Instant::now();
     slot.run(1)?;
     let reason = loop {
@@ -105,7 +116,12 @@ pub fn idle(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<()
     Ok(())
 }
 
-pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(), Error> {
+pub fn trial(
+    backend: &mut Rasterbar,
+    limits: &Limits,
+    input: &[u8],
+    case: Case,
+) -> Result<(), Error> {
     let mut second = Vec::new();
     File::open("second")
         .and_then(|f| {
@@ -113,7 +129,7 @@ pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(
                 .read_to_end(&mut second)
         })
         .map_err(|_| Error::Storage)?;
-    let mut slot = acquire(backend, limits, input, 1, 1)?;
+    let mut slot = acquire(backend, limits, input, 1, 1, &case)?;
     slot.run(1)?;
     let start = Instant::now();
     let mut prefix = None;
@@ -137,8 +153,16 @@ pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(
                     stalled = Some(Instant::now());
                     File::create_new("stalled").map_err(|_| Error::Storage)?;
                 }
+                if matches!(case, Case::Pause)
+                    && Path::new("pause")
+                        .try_exists()
+                        .map_err(|_| Error::Storage)?
+                {
+                    break;
+                }
             }
-            State::WaitingPeers if stalled.is_some() => break,
+            State::WaitingPeers if stalled.is_some() && matches!(case, Case::Loss) => break,
+            State::LocalLimited if stalled.is_some() && matches!(case, Case::Disk(_)) => break,
             _ => return Err(Error::Unconfirmed),
         }
         tick(start, 85)?;
@@ -146,6 +170,15 @@ pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(
     let prefix = prefix.ok_or(Error::Unconfirmed)?;
     let waiting = Instant::now();
     slot.pause()?;
+    let paused = slot.sample()?;
+    if !matches!(paused.state, State::Paused)
+        || paused.peers != 0
+        || paused.verified_selected != PREFIX
+        || paused.uploaded != 0
+    {
+        return Err(Error::Unconfirmed);
+    }
+    File::create_new("paused").map_err(|_| Error::Storage)?;
     if slot.checkpoint()?.is_some() {
         return Err(Error::Unconfirmed);
     }
@@ -153,7 +186,7 @@ pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(
     assert_eq!(slot.run(1), Err(Error::Blocked));
     File::create_new("released").map_err(|_| Error::Storage)?;
     let handed = Instant::now();
-    slot = acquire(backend, limits, &second, 2, 1)?;
+    slot = acquire(backend, limits, &second, 2, 1, &case)?;
     slot.run(1)?;
     finish(slot, 0)?;
     File::create_new("finished").map_err(|_| Error::Storage)?;
@@ -166,8 +199,17 @@ pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(
     {
         tick(prefix, 125)?;
     }
+    // A referral cannot clear a user pause or restore disk credit.
+    if !matches!(case, Case::Loss) {
+        while !Path::new("resume")
+            .try_exists()
+            .map_err(|_| Error::Storage)?
+        {
+            tick(prefix, 132)?;
+        }
+    }
     let ready = Instant::now();
-    slot = acquire(backend, limits, input, 1, 2)?;
+    slot = acquire(backend, limits, input, 1, 2, &case)?;
     assert_eq!(slot.run(1), Err(Error::Blocked));
     let granted = Instant::now();
     slot.run(2)?;

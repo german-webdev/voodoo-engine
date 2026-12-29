@@ -54,15 +54,49 @@ try {
         Invoke-TrialPython 'strict' 'lab/test_bt_strict.py'
         $env:VE_BT_GUEST = 'isolated'
         $env:VE_BT_OUTAGE = '1'
-        Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
+        # Create a new fixed image inside this disposable guest only. Select
+        # storage through that image object, never by drive letter or disk order.
+        $image = Join-Path $dir 'scratch.vhd'
+        if (Test-Path -LiteralPath $image) { throw 'Existing scratch disk' }
+        $create = Join-Path $dir 'create.txt'
+        ('create vdisk file="' + $image + '" maximum=160 type=fixed') |
+            Set-Content -LiteralPath $create -Encoding Ascii
+        & "$env:SystemRoot\System32\diskpart.exe" /s $create | Out-Null
+        if ($LASTEXITCODE -or (Get-Item -LiteralPath $image).Length -ne (160MB + 512)) {
+            throw 'Scratch creation failed'
+        }
+        try {
+            $attached = Mount-DiskImage -ImagePath $image -PassThru
+            $disk = @($attached | Get-Disk)
+            if ($attached.ImagePath -ne $image -or $disk.Count -ne 1 -or
+                $disk[0].IsBoot -or $disk[0].IsSystem -or $disk[0].PartitionStyle -ne 'RAW' -or
+                $disk[0].Size -ne 160MB -or $disk[0].BusType -ne 'File Backed Virtual') {
+                throw 'Unexpected scratch disk'
+            }
+            $partition = $disk[0] | Initialize-Disk -PartitionStyle MBR -PassThru |
+                New-Partition -UseMaximumSize -AssignDriveLetter
+            if ($partition.DiskNumber -ne $disk[0].Number -or $partition.DriveLetter -notmatch '^[D-Z]$') {
+                throw 'Unexpected scratch partition'
+            }
+            $volume = $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel VE31 -Confirm:$false
+            if ($volume.FileSystem -ne 'NTFS' -or $volume.DriveLetter -ne $partition.DriveLetter) {
+                throw 'Scratch format failed'
+            }
+            $env:VE_BT_SCRATCH = (New-Item -ItemType Directory -Path "$($volume.DriveLetter):\ve-scratch").FullName
+            Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
+        } finally {
+            if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image | Out-Null }
+        }
         $report = Get-Content -LiteralPath .\admission.out
         if (@($report -match '^Consent lab 120 seconds passed$').Count -ne 1) {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
-            $outage = @($report -cmatch "^Outage lab $kind ms ([0-9]+ ){7}retries [0-9]+ passed$")
-            if ($outage.Count -ne 1) { throw 'Incomplete outage trial' }
-            $outage[0]
+            foreach ($variant in 'Outage', 'Pause', 'Disk') {
+                $outage = @($report -cmatch "^$variant lab $kind ms ([0-9]+ ){7}retries 4 passed$")
+                if ($outage.Count -ne 1) { throw 'Incomplete outage trial' }
+                $outage[0]
+            }
             foreach ($case in 'unanswered', 'choked', 'empty') {
                 $idle = @($report -cmatch "^Idle lab $kind $case 30[0-9]{3} passed$")
                 if ($idle.Count -ne 1) { throw 'Incomplete idle peer trial' }

@@ -36,6 +36,52 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_scratch_write_limits(self):
+        import errno
+        from bt_outage import fill
+        stream = Mock()
+        full = OSError(errno.ENOSPC, "disk full")
+        stream.write.side_effect = [65536, full, 4096, full]
+        fill(stream)
+        self.assertEqual([len(c.args[0]) for c in stream.write.call_args_list],
+                         [1 << 20, 1 << 20, 4096, 4096])
+        stream.write.side_effect = OSError(errno.EIO, "write failed")
+        with self.assertRaises(OSError):
+            fill(stream)
+        stream.write.side_effect = len
+        with self.assertRaisesRegex(ValueError, "limit"):
+            fill(stream)
+
+    def test_scratch_requires_separate_empty_bounded_mount(self):
+        from bt_outage import scratch_volume
+        with tempfile.TemporaryDirectory() as work:
+            wd = Path(work).resolve()
+            path = wd/"ve-scratch"
+            path.mkdir()
+            with self.assertRaisesRegex(ValueError, "isolation"):
+                scratch_volume(path, wd)
+            with patch.object(Path, "is_mount", return_value=True):
+                with self.assertRaisesRegex(ValueError, "isolation"):
+                    scratch_volume(path, wd)
+        scratch = MagicMock()
+        scratch.name = "ve-scratch"
+        scratch.resolve.return_value = scratch
+        scratch.stat.return_value.st_dev = scratch.parent.stat.return_value.st_dev = -1
+        with patch("bt_outage.disk_usage") as capacity:
+            capacity.return_value.total = 160 << 20
+            capacity.return_value.free = 96 << 20
+            scratch_volume(scratch, Path.cwd())
+            capacity.return_value.total += 1
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                scratch_volume(scratch, Path.cwd())
+            capacity.return_value.total = 160 << 20
+            capacity.return_value.free -= 1
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                scratch_volume(scratch, Path.cwd())
+            scratch.iterdir.return_value = [Path("existing")]
+            with self.assertRaisesRegex(ValueError, "isolation"):
+                scratch_volume(scratch, Path.cwd())
+
     def test_outage_requires_a_live_socket(self):
         from bt_outage import connected
         peer = Mock()
