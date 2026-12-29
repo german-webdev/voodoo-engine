@@ -42,6 +42,7 @@ def admit():
     layout = admitted.layout
     reply(identity=list(admitted.identity), digest=list(sha256(admitted.raw).digest()),
           v1=bool(layout.v1), v2=bool(layout.v2), private=layout.private,
+          reservable=len(layout.files) == 1 and layout.files[0].size > 2*layout.piece,
           files=[[f.path, f.size] for f in layout.files],
           trackers=[[url.decode("ascii") for url in tier] for tier in admitted.tiers])
     return admitted
@@ -172,6 +173,8 @@ def serve(admitted):
         connect(peer)
 
     def connect(peer):
+        if peer is None:
+            return
         # Preserve the binding's default flags and set pex_lt_v2 for a v2-only topic.
         if admitted.v2_topic:
             handle.connect_peer(peer, 0, 0x8d)
@@ -214,7 +217,10 @@ def serve(admitted):
                 done = running and finished(status, progress, layout, indices, wanted)
                 if running and not done:
                     cutoff = uploading and status.num_pieces == last
-                    switch = source.failed(status.total_wanted_done)
+                    switch = source.refresh_failed(status.total_wanted_done)
+                    if switch is False:
+                        # Keep live transfers, but retry only the latest approved list.
+                        peer = None
                     if cutoff or switch:
                         reopen(switch, status.total_wanted_done)
                         retry = time.monotonic()+1

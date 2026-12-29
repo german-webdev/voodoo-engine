@@ -181,7 +181,14 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
     }
     let keys: &[&str] = match op {
         None => &[
-            "identity", "digest", "v1", "v2", "private", "files", "trackers",
+            "identity",
+            "digest",
+            "v1",
+            "v2",
+            "private",
+            "files",
+            "trackers",
+            "reservable",
         ],
         Some("sample") => {
             if !value["done"].is_boolean()
@@ -251,6 +258,7 @@ fn route(discovery: Discovery) -> Result<Value> {
 }
 
 struct Pending {
+    reservable: bool,
     resolved_by: Option<Discovery>,
     manifest: Manifest,
     digest: [u8; 32],
@@ -352,8 +360,10 @@ impl Rasterbar {
         if cancel.is_none() && digest != <[u8; 32]>::from(Sha256::digest(raw)) {
             return Err(Error::Unconfirmed);
         }
+        let reservable = report["reservable"].as_bool().ok_or(Error::Unconfirmed)?;
         let manifest = manifest(report)?;
         self.pending.replace(Some(Pending {
+            reservable,
             resolved_by,
             manifest: manifest.clone(),
             digest,
@@ -493,7 +503,19 @@ impl BtBackend for Rasterbar {
         {
             return Err(Error::Blocked);
         }
+        if rate.is_some() && !slot.as_ref().is_some_and(|p| p.reservable) {
+            return Err(Error::Unsupported);
+        }
         let lock = claim(grant.staging_root, manifest)?;
+        if rate.is_some() {
+            let path = manifest.files[0]
+                .components
+                .iter()
+                .fold(grant.staging_root.to_owned(), |path, part| path.join(part));
+            if path.try_exists().map_err(|_| Error::Storage)? {
+                return Err(Error::Unsupported);
+            }
+        }
         let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
         pending.worker.call(

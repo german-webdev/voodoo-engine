@@ -143,6 +143,56 @@ fn explicit_consent_and_revocation() {
 }
 
 #[test]
+fn positive_upload_requires_a_fresh_reservable_file() {
+    let mut b = backend();
+    let tracker = "http://127.0.0.1:19082/announce";
+    for count in 1..=3 {
+        let size = count * 16384;
+        let raw = format!(
+            "d8:announce{}:{tracker}4:infod6:lengthi{size}e4:name1:x12:piece lengthi16384e6:pieces{}:{}ee",
+            tracker.len(),
+            count * 20,
+            "a".repeat(count * 20),
+        );
+        let m = b
+            .inspect(
+                raw.as_bytes(),
+                &Limits {
+                    metadata_bytes: raw.len(),
+                    pieces: count,
+                    payload_bytes: size as u64,
+                    ..limits()
+                },
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing");
+        std::fs::write(root.join("x"), b"existing").unwrap();
+        let mut p = policy();
+        p.discovery = Discovery::Tracker(0);
+        p.upload_bytes_per_second = std::num::NonZeroU64::new(65536);
+        let grant = Grant {
+            task: 1,
+            epoch: 1,
+            staging_root: if count == 3 { &root } else { &missing },
+            resume: None,
+        };
+        let selection = Selection {
+            manifest: m.id,
+            files: vec![0],
+        };
+        assert!(matches!(
+            b.prepare(&m, selection, grant, p),
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(std::fs::read(root.join("x")).unwrap(), b"existing");
+        assert!(!missing.exists());
+        assert!(b.admitted_digest().is_some());
+    }
+}
+
+#[test]
 fn reject_before_opening_a_grant() {
     let mut b = backend();
     let m = b.inspect(RAW, &limits()).unwrap();

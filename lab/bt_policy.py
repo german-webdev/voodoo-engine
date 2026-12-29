@@ -17,7 +17,8 @@ from bt_wire import EXT, HEADER, HOST, SEED, bencode, compact, send, take
 from verify import blocks
 
 
-def tracker(listener, done, topic, port, peer, events):
+def tracker(listener, done, topic, port, peer, events, empty=False):
+    refreshes = 0
     while not done.done():
         try:
             sock, _ = listener.accept()
@@ -35,10 +36,19 @@ def tracker(listener, done, topic, port, peer, events):
                     "announce headers")
             event = fields.get(b"event", b"refresh")
             events.append((port, event, int(fields[b"uploaded"])))
+            peers = compact(peer)
+            if empty and event == b"started":
+                peers = b""
             if port == 19080 and event == b"refresh":
-                sock.sendall(b"HTTP/1.0 503 Unavailable\r\n\r\n")
-                continue
-            body = bencode({b"interval": 1 if port == 19080 else 60, b"peers": compact(peer)})
+                refreshes += 1
+                if not empty or refreshes == 3:
+                    sock.sendall(b"HTTP/1.0 503 Unavailable\r\n\r\n")
+                    continue
+                if refreshes == 2:
+                    peers = []
+            body = bencode({b"interval": 1 if port == 19080 else 60, b"peers": peers})
+            if port == 19082 and peer == 19204 and event == b"started":
+                events.append("P2 referral")
             sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body)
 
 
@@ -67,6 +77,8 @@ def referral(listener, topic, private, events, trap):
                         "PEX consent")
                 seen.append("extensions")
                 packet = {b"added": compact(19200 if private else 19204), b"added.f": b"\2"}
+                if not private:
+                    events.append("P2 referral")
                 if not private or trap:
                     send(sock, b"\x14\x09"+bencode(packet))
             else:
@@ -132,6 +144,17 @@ def upload(listener, topic, data, verified):
             transfer(sock, data, final, verified)
 
 
+class SecondPeer(Listener):
+    def __init__(self, sock, ports, events):
+        super().__init__(sock, ports, HOST)
+        self.events = events
+
+    def accept(self):
+        pair = super().accept()
+        self.events.append("P2 accepted")
+        return pair
+
+
 def trial(cmd, inputs, seed, name, data, kind, scenario):
     guard()
     trap = scenario == "private-trap"
@@ -154,11 +177,13 @@ def trial(cmd, inputs, seed, name, data, kind, scenario):
 
         def listen(port):
             allowed.add(("TCP", "connect", HOST, port))
+            if port == 19204:
+                return SecondPeer(bind(stack, HOST, port), ports, events)
             return Listener(bind(stack, HOST, port), ports, HOST)
 
         try:
             if private:
-                jobs.append(pool.submit(tracker, listen(19080), done, topic, 19080, 19203, events))
+                jobs.append(pool.submit(tracker, listen(19080), done, topic, 19080, 19203, events, not trap))
             jobs.append(pool.submit(tracker, listen(19082), done, topic, 19082,
                                     19204 if private else 19203, events))
             if sharing:
@@ -178,12 +203,19 @@ def trial(cmd, inputs, seed, name, data, kind, scenario):
         require(answer == [*expected, "staged"] and (wd/"payload"/name).read_bytes() == data,
                 "policy result")
         sequence = [(19082, b"started", 0), (19082, b"stopped", P if sharing else 0)]
+        if not sharing:
+            require(events.count("P2 accepted") == events.count("P2 referral") == 1 and
+                    events.index("P2 accepted") > events.index("P2 referral"), "unapproved P2")
+            events.remove("P2 accepted")
+            events.remove("P2 referral")
         if private:
             require(events.index("closed") < events.index(sequence[0]), "late P1 disconnect")
             if not trap:
-                require(events.index((19080, b"refresh", 0)) < events.index("closed"), "idle P1")
+                require(events[:4] == [(19080, b"started", 0)]+[(19080, b"refresh", 0)]*3,
+                        "early private switch")
             events.remove("closed")
-            sequence = [(19080, event, 0) for event in (b"started", b"refresh", b"stopped")]+sequence
+            expected = [b"started"]+[b"refresh"]*(1 if trap else 3)+[b"stopped"]
+            sequence = [(19080, event, 0) for event in expected]+sequence
         elif not sharing:
             sequence.insert(1, "closed")
         require(events == sequence, "announce order")

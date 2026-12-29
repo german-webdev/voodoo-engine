@@ -68,8 +68,8 @@ def peer_list(reply, host):
     check(type(reply) is dict and b"failure reason" not in reply, "announce error")
     values = reply.get(b"peers6" if host == V6 and b"peers6" in reply else b"peers")
     if type(values) is not list:
-        return compact(values, host)
-    check(0 < len(values) <= 16, "peer count")
+        return [] if values == b"" else compact(values, host)
+    check(len(values) <= 16, "peer count")
     for item in values:
         check(type(item) is dict and item.get(b"ip") == host.encode(), "peer address")
         endpoint(host, item.get(b"port"))
@@ -147,7 +147,7 @@ def udp_announce(target, topic, client, event, left, downloaded, uploaded=0):
                     return None
                 delay = int.from_bytes(reply[:4], "big")
                 check(0 < delay <= 86400, "UDP interval")
-                return compact(reply[12:], host), delay
+                return (compact(reply[12:], host) if len(reply) > 12 else []), delay
             except (OSError, ValueError):
                 if attempt:
                     raise
@@ -258,9 +258,10 @@ class Discovery:
         return send(target, self.topic, self.client, event, max(0, self.total-downloaded),
                     downloaded, self.uploaded)
 
-    def failed(self, downloaded):
+    def refresh_failed(self, downloaded):
+        """None before the interval, False on success (including an empty peer list)."""
         if self.refresh is None or monotonic() < self.refresh:
-            return False
+            return None
         try:
             peers, delay = self.announce(self.active, "", downloaded)
         except (OSError, ValueError):
@@ -300,6 +301,9 @@ class Discovery:
             self.active = target
             if self.private_pair:
                 self.refresh = monotonic()+delay
+                if not peers:
+                    return None
+            check(peers, "empty tracker")
             if self.pex:
                 from bt_exchange import exchange
                 origin = peers[0]

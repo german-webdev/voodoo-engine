@@ -50,6 +50,31 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(ValueError):
                 referrals(bencode(packet), HOST, origin)
 
+    def test_empty_private_tracker_waits_for_refresh(self):
+        from bt_discovery import Discovery, V4, V6, peer_list
+        from bt_wire import compact
+        for empty in (b"", []):
+            self.assertEqual(peer_list({b"peers": empty}, V4), [])
+            self.assertEqual(peer_list({b"peers6": empty}, V6), [])
+        tiers = ((b"udp://127.0.0.1:19080/announce", b"udp://127.0.0.1:19082/announce"),)
+        pair = Discovery({"private": [0, 1]}, bytes(20), tiers, 1)
+        empty = (60).to_bytes(4, "big")+bytes(8)
+        responses = [bytes(8), empty, bytes(8), empty+compact(19203), bytes(8), empty]
+        with patch("bt_discovery.guard"), patch("bt_discovery.socket.socket") as sockets, \
+                patch("bt_discovery.udp_call", side_effect=responses):
+            self.assertIsNone(pair.start())
+            self.assertIsNone(pair.refresh_failed(0))
+            pair.refresh = 0
+            self.assertIs(pair.refresh_failed(0), False)
+            self.assertEqual(pair.candidates, [(V4, 19203)])
+            pair.refresh = 0
+            self.assertIs(pair.refresh_failed(0), False)
+            self.assertEqual(pair.candidates, [])
+            self.assertEqual(pair.active, pair.targets[0])
+            self.assertEqual(len(pair.targets), 2)
+            calls = sockets.return_value.__enter__.return_value.connect.call_args_list
+            self.assertEqual([call.args for call in calls], [((V4, 19080),)]*3)
+
     def test_private_rotation_and_pex_cache(self):
         from bt_discovery import Discovery, V4
         tiers = ((b"http://127.0.0.1:19080/announce", b"http://127.0.0.1:19082/announce"),)
@@ -62,9 +87,9 @@ class Corpus(unittest.TestCase):
         with patch("bt_discovery.guard"), patch.object(pair, "announce",
                 side_effect=[([p1, p2], 1), OSError(), OSError(), ([p2], 1), OSError()]):
             self.assertEqual(pair.start(), p1)
-            self.assertFalse(pair.failed(0))
+            self.assertFalse(pair.refresh_failed(0))
             pair.refresh = 0
-            self.assertTrue(pair.failed(0))
+            self.assertTrue(pair.refresh_failed(0))
             pair.retire_tracker(0)
             self.assertEqual(pair.candidates, [])
             self.assertEqual(pair.start(), p2)
