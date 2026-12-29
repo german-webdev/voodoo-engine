@@ -321,3 +321,5 @@ if __name__ == "__main__":
             routes(cmd, Path(sys.argv[3]).resolve(), inputs, seed, check_subset)
             from bt_policy import suite as policy
             policy(cmd, inputs, seed)
+            from bt_seeding import suite as seeding
+            seeding(cmd, inputs)

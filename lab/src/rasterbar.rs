@@ -190,6 +190,19 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             "trackers",
             "reservable",
         ],
+        Some("seed_sample") => {
+            if value["uploaded"].as_u64().is_none()
+                || value["seconds"].as_u64().is_none()
+                || !matches!(value["peers"].as_u64(), Some(0 | 1))
+                || !matches!(
+                    value["state"].as_str(),
+                    Some("seeding" | "changed" | "manual" | "ratio" | "time" | "failed")
+                )
+            {
+                return Err(Error::Unconfirmed);
+            }
+            &["uploaded", "seconds", "state", "peers"]
+        }
         Some("sample") => {
             if !value["done"].is_boolean()
                 || value["verified"].as_u64().is_none()
@@ -406,6 +419,7 @@ impl BtBackend for Rasterbar {
                 "lab-pex".into(),
                 "private-tracker-pair".into(),
                 "bounded-tcp-upload".into(),
+                "single-file-read-only-seed".into(),
             ],
             magnets: formats.clone(),
             metainfo: formats,
@@ -465,9 +479,23 @@ impl BtBackend for Rasterbar {
             .discovery
             .authorize(privacy, u32::try_from(count).map_err(|_| Error::Invalid)?)?;
         let rate = policy.upload_bytes_per_second.map(|r| r.get());
+        let seed = match policy.seed {
+            Seed::Off => None,
+            Seed::UntilStopped => Some([0, 0]),
+            Seed::Timed(seconds) => Some([seconds.get(), 0]),
+            Seed::Ratio(milli) => Some([0, u64::from(milli.get())]),
+            Seed::FirstOf {
+                seconds,
+                ratio_milli,
+            } => Some([seconds.get(), u64::from(ratio_milli.get())]),
+        };
         if ((manifest.private || matches!(policy.discovery, Discovery::TrackerWithPex(_)))
             && policy.transport != Transport::Tcp)
-            || !matches!(policy.seed, Seed::Off)
+            || (seed.is_some()
+                && (rate.is_none()
+                    || manifest.files.len() != 1
+                    || manifest.files[0].bytes > 4 << 20
+                    || manifest.files[0].components.len() != 1))
             || rate.is_some_and(|n| {
                 !(16_384..=1_048_576).contains(&n)
                     || policy.transport != Transport::Tcp
@@ -519,7 +547,7 @@ impl BtBackend for Rasterbar {
         let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
         pending.worker.call(
-            json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport,"rate":rate}),
+            json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport,"rate":rate,"seed":seed}),
             &[],
             None,
         )?;
@@ -535,6 +563,9 @@ impl BtBackend for Rasterbar {
             manifest: pending.manifest,
             selection,
             can_upload: rate.is_some(),
+            can_seed: seed.is_some(),
+            checked: false,
+            published: false,
             total,
             running: false,
         }))
@@ -694,12 +725,15 @@ struct Active {
     selection: Selection,
     total: u64,
     can_upload: bool,
+    can_seed: bool,
+    checked: bool,
+    published: bool,
     running: bool,
 }
 
 impl Active {
     fn paused(&self) -> Result<()> {
-        if self.running || self.lock.is_none() {
+        if self.running || self.published || self.lock.is_none() {
             Err(Error::Blocked)
         } else {
             Ok(())
@@ -726,6 +760,7 @@ impl Session for Active {
             &[],
             None,
         )?;
+        self.checked = false;
         self.running = true;
         Ok(())
     }
@@ -733,6 +768,27 @@ impl Session for Active {
     fn sample(&self) -> Result<Sample> {
         if self.lock.is_none() {
             return Err(Error::Blocked);
+        }
+        if self.published {
+            let report = self
+                .worker
+                .borrow_mut()
+                .call(json!({"op":"seed_sample"}), &[], None)?;
+            let state = match report["state"].as_str() {
+                Some("seeding") => State::Seeding,
+                Some("changed") => State::SeedStopped(Stop::Changed),
+                Some("manual") => State::SeedStopped(Stop::Manual),
+                Some("ratio") => State::SeedStopped(Stop::Ratio),
+                Some("time") => State::SeedStopped(Stop::Time),
+                _ => return Err(Error::Unconfirmed),
+            };
+            return Ok(Sample {
+                state,
+                verified_selected: self.total,
+                uploaded: report["uploaded"].as_u64().ok_or(Error::Unconfirmed)?,
+                seed_seconds: report["seconds"].as_u64().ok_or(Error::Unconfirmed)?,
+                peers: parse(report["peers"].clone(), serde_json::from_value)?,
+            });
         }
         let report = self.worker.borrow_mut().call(
             json!({"op":"sample", "files":self.selection.files}),
@@ -764,6 +820,9 @@ impl Session for Active {
         if self.lock.is_none() {
             return Err(Error::Blocked);
         }
+        if self.published {
+            return self.stop_seed();
+        }
         if self.running {
             self.worker
                 .get_mut()
@@ -780,20 +839,40 @@ impl Session for Active {
 
     fn recheck(&mut self, cancel: &AtomicBool) -> Result<()> {
         self.paused()?;
+        self.checked = false;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         self.worker
             .get_mut()
             .call(json!({"op":"recheck"}), &[], Some(cancel))?;
+        self.checked = true;
         Ok(())
     }
 
-    fn seed_read_only(&mut self, _: &Path) -> Result<()> {
-        Err(Error::Unsupported)
+    fn seed_read_only(&mut self, published_root: &Path) -> Result<()> {
+        self.paused()?;
+        if !self.can_seed {
+            return Err(Error::Unsupported);
+        }
+        if !self.checked || !published_root.is_absolute() || published_root.to_str().is_none() {
+            return Err(Error::Blocked);
+        }
+        self.worker
+            .get_mut()
+            .call(json!({"op":"seed","published":published_root}), &[], None)?;
+        self.published = true;
+        Ok(())
     }
+
     fn stop_seed(&mut self) -> Result<()> {
-        Err(Error::Unsupported)
+        if self.lock.is_none() || !self.published {
+            return Err(Error::Blocked);
+        }
+        self.worker
+            .get_mut()
+            .call(json!({"op":"stop_seed"}), &[], None)?;
+        Ok(())
     }
 
     fn shutdown(&mut self) -> Result<()> {

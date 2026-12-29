@@ -143,6 +143,46 @@ fn explicit_consent_and_revocation() {
 }
 
 #[test]
+fn read_only_seed_requires_a_positive_rate() {
+    let mut b = backend();
+    let raw = b"d8:announce31:http://127.0.0.1:19082/announce4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+    let m = b
+        .inspect(
+            raw,
+            &Limits {
+                metadata_bytes: raw.len(),
+                ..limits()
+            },
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("unopened");
+    for seed in [
+        Seed::UntilStopped,
+        Seed::Ratio(std::num::NonZeroU32::new(1).unwrap()),
+    ] {
+        let selection = Selection {
+            manifest: m.id,
+            files: vec![0],
+        };
+        let grant = Grant {
+            task: 1,
+            epoch: 1,
+            staging_root: &root,
+            resume: None,
+        };
+        let mut p = policy();
+        p.discovery = Discovery::Tracker(0);
+        p.seed = seed;
+        assert!(matches!(
+            b.prepare(&m, selection, grant, p),
+            Err(Error::Unsupported)
+        ));
+        assert!(!root.exists());
+    }
+}
+
+#[test]
 fn positive_upload_requires_a_fresh_reservable_file() {
     let mut b = backend();
     let tracker = "http://127.0.0.1:19082/announce";

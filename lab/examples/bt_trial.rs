@@ -26,7 +26,26 @@ fn trial() -> Result<(), Error> {
     let mut mode = args.next();
     let mut transport = Transport::Tcp;
     let mut rate = None;
+    let seed_mode = mode.clone();
+    let mut seeding = Seed::Off;
     let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
+        Some(
+            which @ ("--seed-ratio" | "--seed-time" | "--seed-first" | "--seed-last"
+            | "--seed-manual" | "--seed-change" | "--seed-edit"),
+        ) => {
+            use std::num::{NonZeroU32, NonZeroU64};
+            rate = NonZeroU64::new(65536);
+            seeding = match which {
+                "--seed-time" => Seed::Timed(NonZeroU64::new(2).unwrap()),
+                "--seed-ratio" => Seed::Ratio(NonZeroU32::new(500).unwrap()),
+                "--seed-first" | "--seed-last" => Seed::FirstOf {
+                    seconds: NonZeroU64::new(if which == "--seed-first" { 2 } else { 30 }).unwrap(),
+                    ratio_milli: NonZeroU32::new(500).unwrap(),
+                },
+                _ => Seed::UntilStopped,
+            };
+            Discovery::Tracker(0)
+        }
         Some("--pex") => Discovery::TrackerWithPex(0),
         Some("--private-pair") => Discovery::PrivatePair(0, 1),
         Some("--upload") => {
@@ -122,10 +141,11 @@ fn trial() -> Result<(), Error> {
         staging_root: &root,
         resume: None,
     };
+    let seeded = !matches!(seeding, Seed::Off);
     let policy = Policy {
         discovery,
         transport,
-        seed: Seed::Off,
+        seed: seeding,
         upload_bytes_per_second: rate,
     };
     let mut session = backend.prepare(
@@ -229,7 +249,70 @@ fn trial() -> Result<(), Error> {
         session.recheck(&AtomicBool::new(true)),
         Err(Error::Cancelled)
     ));
+    let published = std::env::current_dir()
+        .map_err(|_| Error::Storage)?
+        .join("published");
+    if seeded {
+        assert!(matches!(
+            session.seed_read_only(&published),
+            Err(Error::Blocked)
+        ));
+    }
     session.recheck(&cancel)?;
+    if seeded {
+        let which = seed_mode.as_deref().and_then(|p| p.to_str()).unwrap();
+        let name = &manifest.files[0].components[0];
+        std::fs::create_dir(&published).map_err(|_| Error::Storage)?;
+        let mut input = File::open(root.join(name)).map_err(|_| Error::Storage)?;
+        let mut output = File::create_new(published.join(name)).map_err(|_| Error::Storage)?;
+        let mut buffer = [0; 65536];
+        loop {
+            let count = input.read(&mut buffer).map_err(|_| Error::Storage)?;
+            if count == 0 {
+                break;
+            }
+            io::Write::write_all(&mut output, &buffer[..count]).map_err(|_| Error::Storage)?;
+        }
+        output.sync_all().map_err(|_| Error::Storage)?;
+        drop(output);
+        println!("published");
+        session.seed_read_only(&published)?;
+        assert!(matches!(session.run(1), Err(Error::Blocked)));
+        assert!(matches!(
+            session.seed_read_only(&published),
+            Err(Error::Blocked)
+        ));
+        let deadline = Instant::now() + Duration::from_secs(14);
+        loop {
+            let status = session.sample()?;
+            if let State::SeedStopped(reason) = status.state {
+                let reason = match reason {
+                    Stop::Manual => "manual",
+                    Stop::Time => "time",
+                    Stop::Ratio => "ratio",
+                    Stop::Changed => "changed",
+                    Stop::Disabled => return Err(Error::Unconfirmed),
+                };
+                println!(
+                    "stopped {reason} {} {}",
+                    status.uploaded, status.seed_seconds
+                );
+                break;
+            }
+            if !matches!(status.state, State::Seeding) || Instant::now() >= deadline {
+                return Err(Error::Unconfirmed);
+            }
+            if which == "--seed-manual" && status.uploaded > (1 << 18) {
+                session.stop_seed()?;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        assert!(matches!(
+            session.seed_read_only(&published),
+            Err(Error::Unsupported)
+        ));
+    }
     session.shutdown()?;
     session.shutdown()?;
     assert!(matches!(session.run(1), Err(Error::Blocked)));
