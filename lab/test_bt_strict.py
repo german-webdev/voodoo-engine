@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from bt_adapter import select
+from bt_admission import check_subset
 from bt_generate import build
 from bt_recheck import recheck
 from bt_strict import LIMITS, Reader, inspect, match_info, topics
@@ -114,6 +115,17 @@ class Strict(unittest.TestCase):
                 del top[b"piece layers"]
             with self.assertRaises(ValueError):
                 inspect(bencode(top))
+
+    def test_subset_witness(self):
+        files = {b"a": bytes(196608), b"b": bytes(131072), b"c": bytes(196608)}
+        for meta, allowed in (({}, {0, 1}), ({b"meta version": 2}, {1})):
+            check_subset(meta, files, allowed, False)
+            check_subset(meta, files, set(), True)
+            for observed in (set(), {0}, {0, 1, 2}):
+                with self.assertRaises(ValueError):
+                    check_subset(meta, files, observed, False)
+            with self.assertRaises(ValueError):
+                check_subset(meta, files, {2}, True)
 
     def test_disk_checks_both_hashes(self):
         layout = inspect(self.edge).layout

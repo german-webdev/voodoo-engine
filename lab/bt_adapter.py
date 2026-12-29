@@ -71,17 +71,18 @@ def transfer(lt, admitted):
             priorities = select(admitted.identity, admitted, wanted, indices, count)
             if cancelled():
                 raise InterruptedError
-            Path("selected").touch()
             handle.prioritize_files(priorities)
             # Priority changes are asynchronous. Wait for the new selection before resume.
             while True:
                 current = handle.get_file_priorities()
-                if all(current[indices[i]] == 4 for i in wanted if layout.files[i].size):
+                if all(current[index] == priorities[index] for i, index in enumerate(indices)
+                       if layout.files[i].size):
                     break
                 if cancelled():
                     raise InterruptedError
                 check(time.monotonic() < deadline, "selection timeout")
                 time.sleep(.01)
+            Path("expanded" if len(wanted) == len(indices) else "selected").touch()
             handle.resume()
             retry = 0
             while True:
@@ -106,9 +107,14 @@ def transfer(lt, admitted):
                 time.sleep(.01)
             if len(wanted) < len(indices):
                 file = layout.files[wanted[0]]
-                data = Path("payload", *file.path).read_bytes()
-                check(len(data) == file.size, "subset size")
-                print("subset", sha256(data).hexdigest(), flush=True)
+                digest = sha256()
+                with Path("payload", *file.path).open("rb") as source:
+                    for part in iter(lambda: source.read(65536), b""):
+                        if cancelled():
+                            raise InterruptedError
+                        digest.update(part)
+                    check(source.tell() == file.size, "subset size")
+                print("subset", digest.hexdigest(), flush=True)
         recheck("payload", layout, cancelled)
         if cancelled():
             raise InterruptedError

@@ -14,7 +14,17 @@ from bt_verify import P, decode, expected, inventory, require
 from bt_wire import HEADER, SEED, bencode, send, take
 
 
-def seed(listener, done, top, files, events, wd, fault):
+def check_subset(meta, files, requested, restart):
+    # Compute piece coverage independently from the first two fixture lengths.
+    first, middle = list(files.values())[:2]
+    start = len(first)
+    if b"meta version" in meta:
+        start += -start % P
+    allowed = set(range(start//P, (start+len(middle)+P-1)//P))
+    require(requested <= allowed and (restart or requested == allowed), "subset pieces")
+
+
+def seed(listener, done, top, files, events, wd, fault, requested):
     meta = top[b"info"]
     info = bencode(meta)
     topics = set()
@@ -88,7 +98,9 @@ def seed(listener, done, top, files, events, wd, fault):
                     events.append("bad" if bad else "proof")
                     send(sock, b"\x16" + msg[1:] + reply)
                 elif msg.startswith(b"\6"):
-                    require((wd / "selected").exists(), "early payload")
+                    if not (wd / "expanded").exists():
+                        require((wd / "selected").exists(), "early payload")
+                        requested.add(unpack("!I", msg[1:5])[0])
                     if "metadata" in events and top.get(b"piece layers"):
                         require("proof" in events, "payload before good proof")
                     index, start, n = unpack("!III", msg[1:])
@@ -113,15 +125,18 @@ def trial(command, raw, top, files, fault="", restart=False):
         for again in ([False, True] if restart else [False]):
             if again:
                 (wd / "selected").unlink()
+                (wd / "expanded").unlink()
                 with (output / "ve-edge/tail").open("r+b") as f:
                     f.truncate(P)
-            server = partial(seed, fault="" if again else fault)
+            requested = set()
+            server = partial(seed, fault="" if again else fault, requested=requested)
             answer, events = process(command, wd, top, files, fault != "invalid", server=server, timeout=120)
             require(("metadata" in events) == (magnet and fault != "invalid"), "metadata trace")
             if reject:
                 require(answer == ["cancelled" if fault == "cancel" else "rejected"] and
                         "block" not in events and not (wd / "selected").exists() and
-                        not list(output.iterdir()), "unexpected admission")
+                        not (wd / "expanded").exists() and not list(output.iterdir()),
+                        "unexpected admission")
                 if fault in ("bad-proof", "short-proof"):
                     require(events.count("bad") == 3, "missing bad proof")
                 if fault == "cancel":
@@ -132,7 +147,9 @@ def trial(command, raw, top, files, fault="", restart=False):
             digest = sha256(bencode(envelope) if magnet else raw).hexdigest()
             subset = ["subset", sha256(list(files.values())[1]).hexdigest()] if len(files) > 1 else []
             require(answer == ["admitted", digest, *subset, "staged"], "selection or input mismatch")
-            require("block" in events, "missing transfer")
+            require("block" in events and (wd / "expanded").exists(), "missing transfer")
+            if len(files) > 1:
+                check_subset(top[b"info"], files, requested, again)
             if magnet and top.get(b"piece layers"):
                 proofs = [e for e in events if e in ("drop", "bad", "proof")]
                 require(proofs == (["drop", "bad", "proof"] if fault == "recover" and not again
