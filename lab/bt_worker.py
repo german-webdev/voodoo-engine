@@ -71,7 +71,7 @@ def wait_alert(session, kind, reason):
         time.sleep(.01)
 
 
-def pause_and_flush(lt, session, handle):
+def pause_and_flush(lt, session, handle, uploading=False):
     # Old alerts cannot acknowledge a new pause or an explicit disk barrier.
     session.pop_alerts()
     handle.pause()
@@ -82,8 +82,9 @@ def pause_and_flush(lt, session, handle):
     handle.flush_cache()
     wait_alert(session, lt.cache_flushed_alert, "flush timeout")
     status = handle.status()
-    check(status.paused and not status.errc.value() and not status.total_payload_upload,
+    check(status.paused and not status.errc.value() and (uploading or not status.total_payload_upload),
           "flush failed")
+    return status.total_payload_upload
 
 
 def finished(status, progress, layout, indices, wanted):
@@ -100,17 +101,76 @@ def serve(admitted):
         reply()
         return
     route = msg["route"]
-    check(msg["op"] == "prepare" and (not admitted.layout.private or type(route) is int), "prepare")
+    check(msg["op"] == "prepare", "prepare")
     root = Path(msg["root"])
     lt = binding()
     layout = admitted.layout
     topic = layout.v2 if admitted.v2_topic else layout.v1 or layout.v2
     source = Discovery(route, topic[:20], admitted.tiers,
                        sum(f.size for f in layout.files))
+    transport = msg["transport"]
+    check(source.private_pair == layout.private or type(route) is int, "private consent")
+    rate = msg.get("rate")
+    uploading = rate is not None
+    last = (source.total-1)//layout.piece
+    if uploading:
+        check(type(rate) is int and 16384 <= rate <= 1048576 and not layout.private and
+              type(route) is int and transport == "tcp" and len(layout.files) == 1 and
+              last >= 2 and not root.joinpath(*layout.files[0].path).exists(), "upload grant")
     host = source.targets[0][1] if source.targets else V4
     check(all(t[1] == host for t in source.targets), "mixed address families")
-    session, handle, indices, count = open_handle(lt, admitted, root, msg["transport"], host)
-    fallback = msg["transport"] == "mixed"
+    session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
+    fallback = transport == "mixed"
+    baseline = 0
+
+    def apply_selection():
+        priorities = select(identity, admitted, wanted, indices, count)
+        handle.prioritize_files(priorities)
+        deadline = time.monotonic()+5
+        while True:
+            current = handle.get_file_priorities()
+            if all(current[index] == priorities[index] for i, index in enumerate(indices)
+                   if layout.files[i].size):
+                break
+            check(time.monotonic() < deadline, "selection timeout")
+            time.sleep(.01)
+        if uploading:
+            # Never grant a payload slot to a handle allowed to fetch the final piece.
+            handle.piece_priority(last, 0)
+            check(handle.piece_priority(last) == 0 and not handle.have_piece(last), "reservation")
+            handle.set_upload_limit(rate)
+            # A peer may become a seed while announcing the next wanted piece.
+            session.apply_settings(dict(unchoke_slots_limit=1, upload_rate_limit=rate,
+                                        close_redundant_connections=False))
+
+    def pause():
+        nonlocal baseline
+        sent = max(handle.status().total_payload_upload,
+                   pause_and_flush(lt, session, handle, uploading))
+        check(uploading or sent == 0, "unexpected upload")
+        source.uploaded = max(source.uploaded, baseline+sent)
+        baseline = source.uploaded
+
+    def retire():
+        nonlocal session, handle, uploading
+        session.remove_torrent(handle)
+        wait_alert(session, lt.torrent_removed_alert, "removal timeout")
+        # No resume data, remembered peer or queued upload crosses this barrier.
+        session = handle = None
+        uploading = False
+
+    def reopen(switch, downloaded):
+        nonlocal session, handle, indices, count, peer
+        pause()
+        retire()
+        if switch:
+            source.retire_tracker(downloaded)
+            peer = source.start(downloaded)
+        session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
+        apply_selection()
+        handle.resume()
+        connect(peer)
+
     def connect(peer):
         # Preserve the binding's default flags and set pex_lt_v2 for a v2-only topic.
         if admitted.v2_topic:
@@ -132,16 +192,8 @@ def serve(admitted):
             if op == "run":
                 check(not running, "already running")
                 wanted = msg["files"]
-                priorities = select(bytes(msg["identity"]), admitted, wanted, indices, count)
-                handle.prioritize_files(priorities)
-                deadline = time.monotonic()+5
-                while True:
-                    current = handle.get_file_priorities()
-                    if all(current[index] == priorities[index] for i, index in enumerate(indices)
-                           if layout.files[i].size):
-                        break
-                    check(time.monotonic() < deadline, "selection timeout")
-                    time.sleep(.01)
+                identity = bytes(msg["identity"])
+                apply_selection()
                 peer = source.start(handle.status().total_wanted_done)
                 handle.resume()
                 connect(peer)
@@ -151,10 +203,21 @@ def serve(admitted):
                 retry = time.monotonic()+1
             elif op == "sample":
                 status = handle.status()
-                check(not status.errc.value() and not status.total_payload_upload, "session error")
+                check(not status.errc.value() and (uploading or not status.total_payload_upload),
+                      "session error")
+                if uploading and running:
+                    check(handle.piece_priority(last) == 0 and not handle.have_piece(last),
+                          "reservation lost")
+                    source.uploaded = max(source.uploaded, baseline+status.total_payload_upload)
                 progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 observed = msg["files"]
                 done = running and finished(status, progress, layout, indices, wanted)
+                if running and not done:
+                    cutoff = uploading and status.num_pieces == last
+                    switch = source.failed(status.total_wanted_done)
+                    if cutoff or switch:
+                        reopen(switch, status.total_wanted_done)
+                        retry = time.monotonic()+1
                 if running and not done and fallback:
                     now = time.monotonic()
                     if status.total_payload_download != last_payload:
@@ -175,12 +238,18 @@ def serve(admitted):
                     retry = time.monotonic()+1
                 session.pop_alerts()
                 reply(verified=sum(progress[indices[i]] for i in observed),
-                      peers=status.num_peers, uploaded=status.total_payload_upload, done=done)
+                      peers=status.num_peers, uploaded=source.uploaded, done=done)
                 continue
             elif op == "pause":
                 check(running, "not running")
-                pause_and_flush(lt, session, handle)
-                source.stop(handle.status().total_wanted_done)
+                pause()
+                downloaded = handle.status().total_wanted_done
+                if source.private_pair or uploading:
+                    # Even a failed started event on resume may select another tracker.
+                    # Never reactivate an old peer list or a previous upload grant.
+                    retire()
+                    session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
+                source.stop(downloaded)
                 running = False
             elif op == "recheck":
                 check(not running, "pause first")
@@ -189,7 +258,8 @@ def serve(admitted):
                 raise ValueError("unknown request")
             reply()
     finally:
-        session.remove_torrent(handle)
+        if handle is not None and handle.is_valid():
+            session.remove_torrent(handle)
         source.stop()
     reply()
 

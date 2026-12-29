@@ -36,6 +36,48 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_pex_packet(self):
+        from bt_exchange import referrals
+        from bt_wire import compact, HOST
+        origin = (HOST, 19203)
+        added = compact(19204)
+        self.assertEqual(referrals(bencode({b"added": added}), HOST, origin), [(HOST, 19204)])
+        for packet in ({}, {b"added": added+b"\0"}, {b"added": added*2},
+                       {b"added": added, b"dropped": added}, {b"added": compact(19203)},
+                       {b"added": added+compact(19200)}, {b"added": added, b"added.f": b""},
+                       {b"added": added, b"dropped": compact(19200)},
+                       {b"added": added, b"added6": b""}, {b"added": added*700}):
+            with self.assertRaises(ValueError):
+                referrals(bencode(packet), HOST, origin)
+
+    def test_private_rotation_and_pex_cache(self):
+        from bt_discovery import Discovery, V4
+        tiers = ((b"http://127.0.0.1:19080/announce", b"http://127.0.0.1:19082/announce"),)
+        for route in ({"private": [0, 0]}, {"private": [0, 2]}, {"private": [0, True]},
+                      {"private": [1]}, {"pex": False}, {"pex": 2}):
+            with self.assertRaises(ValueError):
+                Discovery(route, bytes(20), tiers, 1)
+        p1, p2 = (V4, 19203), (V4, 19204)
+        pair = Discovery({"private": [0, 1]}, bytes(20), tiers, 1)
+        with patch("bt_discovery.guard"), patch.object(pair, "announce",
+                side_effect=[([p1, p2], 1), OSError(), OSError(), ([p2], 1), OSError()]):
+            self.assertEqual(pair.start(), p1)
+            self.assertFalse(pair.failed(0))
+            pair.refresh = 0
+            self.assertTrue(pair.failed(0))
+            pair.retire_tracker(0)
+            self.assertEqual(pair.candidates, [])
+            self.assertEqual(pair.start(), p2)
+            with self.assertRaises(ValueError):
+                pair.retire_tracker(0)
+        source = Discovery({"pex": 0}, bytes(20), tiers, 1)
+        with patch("bt_discovery.guard"), patch.object(source, "announce", return_value=([p1], 1)), \
+                patch("bt_exchange.exchange", return_value=[p2]) as exchange:
+            self.assertEqual(source.start(), p2)
+            source.stop()
+            self.assertEqual(source.start(), p2)
+            exchange.assert_called_once()
+
     def test_direct_seed_requires_its_own_grant(self):
         from bt_discovery import Dht, Discovery, V4, V6, peer_list
         for host, family in ((V4, socket.AF_INET), (V6, socket.AF_INET6)):
@@ -182,6 +224,12 @@ class Corpus(unittest.TestCase):
         block = b"\0\0\0\1\6"
         events = []
         with patch("sys.platform", "win32"):
+            peer = Mock()
+            peer.recv.side_effect = [block, ConnectionResetError]
+            stream = frames(peer, events, reset_after="extensions")
+            self.assertEqual(next(stream), b"\6")
+            events.append("extensions")
+            self.assertEqual(list(stream), [])
             stream = read(block[:2], block[2:]+block, ConnectionResetError)
             self.assertEqual(next(stream), b"\6")
             events.append("block")
