@@ -1,0 +1,154 @@
+"""Offline admission tests. No native dependency or live peer."""
+from dataclasses import replace
+from hashlib import sha1, sha256
+from pathlib import Path
+import tempfile
+import unittest
+
+from bt_adapter import select
+from bt_generate import build
+from bt_recheck import recheck
+from bt_strict import LIMITS, Reader, inspect, match_info, topics
+from bt_verify import P, decode, reference
+from verify import bencode
+
+
+class Strict(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name) / "inputs"
+        build(cls.root)
+        cls.edge = (cls.root / "ve-edge-hybrid-open.torrent").read_bytes()
+        cls.uri = (cls.root / "ve-edge-hybrid-open.magnet").read_bytes()
+
+    def test_canonical(self):
+        for raw in (b"", b"i1", b"01:a", b"+1:a", b"-1:a", b"1:a0:", b"d1:bi1e1:ai0ee",
+                    b"i-0e", b"i01e", b"i+1e", b"i9223372036854775808e", b"l", b"de0:",
+                    b"d1:ai0e1:ai0ee", b"di1ei1ee", b"9"*100+b":", b"l"*65+b"e"*65,
+                    self.edge[:-1], self.edge + b"\0"):
+            with self.assertRaises(ValueError):
+                Reader(raw).finish()
+        with self.assertRaises(ValueError):
+            inspect(bytearray(self.edge))
+        with self.assertRaises(ValueError):
+            Reader(b"li1ee", replace(LIMITS, nodes=1)).finish()
+        self.assertEqual(Reader(b"li1ee", replace(LIMITS, nodes=2, depth=2)).finish(), [1])
+
+    def test_budgets(self):
+        exact = dict(metadata_bytes=len(self.edge), files=3, pieces=4, path_bytes=13,
+                     components=2, expanded_paths=38, payload_bytes=524322, trackers=2)
+        inspect(self.edge, replace(LIMITS, **exact))
+        for key, bound in exact.items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                inspect(self.edge, replace(LIMITS, **{key: bound-1}))
+
+    def test_invalid_layout(self):
+        for fault in ("missing", "extra", "type", "empty", "wrong", "short", "long", "mixed",
+                      "negative", "private", "alias", "pad", "pad-name", "root", "empty-root",
+                      "leaf", "order", "version", "zero", "power", "hashes", "no-v1", "extra-v1",
+                      "tracker", "symlink", "zero-root", "dict"):
+            top = decode(self.edge)
+            info = top[b"info"]
+            tree = info[b"file tree"]
+            layers = top[b"piece layers"]
+            key, = layers
+            actions = {
+                "missing": lambda: top.pop(b"piece layers"),
+                "extra": lambda: layers.update({bytes(32): layers[key]}),
+                "type": lambda: layers.update({key: [layers[key]]}),
+                "empty": layers.clear,
+                "wrong": lambda: layers.update({key: bytes(96)}),
+                "short": lambda: layers.update({key: layers[key][:64]}),
+                "long": lambda: layers.update({key: layers[key]+bytes(32)}),
+                "mixed": lambda: info.update({b"length": 1}),
+                "negative": lambda: info[b"files"][0].update({b"length": -1}),
+                "private": lambda: info.update({b"private": 2}),
+                "alias": lambda: info.update({b"name.utf-8": b"../name"}),
+                "pad": lambda: info[b"files"].pop(2),
+                "pad-name": lambda: info[b"files"][2].update({b"path": [b"file"]}),
+                "root": lambda: tree[b"tail"][b""].pop(b"pieces root"),
+                "empty-root": lambda: tree[b"empty"][b""].update({b"pieces root": key}),
+                "leaf": lambda: tree[b"tail"].update({b"nested": tree[b"empty"]}),
+                "order": info[b"files"].reverse,
+                "version": lambda: info.update({b"meta version": 3}),
+                "zero": lambda: info.update({b"piece length": 0}),
+                "power": lambda: info.update({b"piece length": P+1}),
+                "hashes": lambda: info.update({b"pieces": bytes(79)}),
+                "no-v1": lambda: info.pop(b"pieces"),
+                "extra-v1": lambda: info.pop(b"meta version"),
+                "tracker": lambda: top.update({b"announce-list": [[]]}),
+                "symlink": lambda: tree[b"short"][b""].update({b"attr": b"l"}),
+                "zero-root": lambda: tree[b"short"][b""].update({b"pieces root": bytes(32)}),
+                "dict": lambda: top.update({b"piece layers": []}),
+            }
+            actions[fault]()
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                inspect(bencode(top))
+
+    def test_paths(self):
+        for parts in ([], [b""], [b".."], [b"."], [b"/root"], [b"a\\b"], [b"b.bin"],
+                      [b"B.BIN"], [b"b.bin", b"child"], [b"x:ads"], [b"NuL .dat"],
+                      [b"COM1"], [b"aux"], [b"x."], [b"y "], [b"\xff"], [b"\0"], [b".pad"]):
+            top = decode((self.root / "ve-set-v1-open.torrent").read_bytes())
+            top[b"info"][b"files"][0][b"path"] = parts
+            with self.subTest(parts=parts), self.assertRaises(ValueError):
+                inspect(bencode(top))
+
+    def test_layers_and_shared_roots(self):
+        for n in (1, P-1, P, P+1, 2*P, 4*P+3):
+            root, layer = reference(b"x"*n)
+            leaf = {b"": {b"length": n, b"pieces root": root}}
+            top = {b"info": {b"meta version": 2, b"piece length": P, b"name": b"dir",
+                             b"file tree": {b"a": leaf, b"b": leaf}}}
+            if n > P:
+                top[b"piece layers"] = {root: layer}
+            admitted = inspect(bencode(top))
+            self.assertEqual(len(admitted.layout.files), 2)
+            if n <= P:
+                top[b"piece layers"] = {}
+                self.assertEqual(inspect(bencode(top)).identity, admitted.identity)
+                top[b"piece layers"][root] = root
+            else:
+                del top[b"piece layers"]
+            with self.assertRaises(ValueError):
+                inspect(bencode(top))
+
+    def test_disk_checks_both_hashes(self):
+        layout = inspect(self.edge).layout
+        root = self.root / "payload"
+        recheck(root, layout, lambda: False)
+        with self.assertRaises(InterruptedError):
+            recheck(root, layout, lambda: True)
+        with self.assertRaisesRegex(ValueError, "v1 data"):
+            recheck(root, replace(layout, pieces=bytes(len(layout.pieces))), lambda: False)
+        files = (*layout.files[:2], replace(layout.files[2], root=b"x"*32))
+        with self.assertRaisesRegex(ValueError, "v2 data"):
+            recheck(root, replace(layout, files=files), lambda: False)
+
+    def test_identity(self):
+        admitted = inspect(self.edge)
+        expected = admitted.layout
+        self.assertEqual(expected.v1, sha1(expected.info).digest())
+        self.assertEqual(expected.v2, sha256(expected.info).digest())
+        for path in self.root.glob("ve-edge-hybrid-open*.magnet"):
+            self.assertEqual(match_info(expected.info, topics(path.read_bytes())), expected)
+        self.assertEqual(topics(self.uri + b"&" + self.uri[8:]), topics(self.uri))
+        for uri in (self.uri[:-1], self.uri + b"&xt=urn:btih:" + b"0"*40,
+                    self.uri + b"&x.pe=invalid", self.uri.replace(b"1220", b"1221"),
+                    self.uri[:-64]+b"0"*64, self.uri + b"&xt=urn:btmh:1220"+b"1"*64):
+            with self.assertRaises(ValueError):
+                match_info(expected.info, topics(uri))
+        top = decode(self.edge)
+        top[b"announce-list"].pop()
+        changed = inspect(bencode(top))
+        for identity, ids in ((changed.identity, [0]), (admitted.identity, [1, 1]),
+                              (admitted.identity, [-1]), (admitted.identity, [3])):
+            with self.assertRaises(ValueError):
+                select(identity, admitted, ids, [0, 1, 3], 4)
+        self.assertEqual(select(admitted.identity, admitted, [2], [0, 1, 3], 4), [0, 0, 0, 4])
+
+
+if __name__ == "__main__":
+    unittest.main()

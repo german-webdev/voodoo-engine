@@ -132,7 +132,7 @@ def serve(listener, done, top, files, events, wd):
                     events.append("block")
 
 
-def process(command, wd, top, files, peer):
+def process(command, wd, top, files, peer, *, server=serve, timeout=18):
     """Trace all threads. The seed and the trace are independent witnesses."""
     guard()
     with local(port=PORT) as listener, tempfile.TemporaryDirectory() as traces:
@@ -143,10 +143,10 @@ def process(command, wd, top, files, peer):
                    VE_PARENT_NET=os.environ["VE_PARENT_NET"])
         with ThreadPoolExecutor(1) as pool:
             result = pool.submit(subprocess.run, [
-                "timeout", "-k", "2", "18", "strace", "-ff", "-yy", "-s", "0",
+                "timeout", "-k", "2", str(timeout), "strace", "-ff", "-yy", "-s", "0",
                 "-o", str(Path(traces) / "trace"), "-e", "trace=" + TRACE, *command],
                 cwd=wd, env=env, stdout=subprocess.PIPE, text=True, check=True)
-            serve(listener, result, top, files, events, wd)
+            server(listener, result, top, files, events, wd)
             answer = result.result().stdout.split()
         logs = [p.read_text().splitlines() for p in Path(traces).glob("trace.*")]
         require(logs and all(log and log[-1] == "+++ exited with 0 +++" for log in logs),

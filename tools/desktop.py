@@ -21,6 +21,7 @@ run("cargo", "clippy", "--frozen", "-p", "ve-lab", "--examples", "--features", "
     "--", "-D", "warnings")
 run(sys.executable, "-B", "lab/test_qualification.py")
 run(sys.executable, "-B", "lab/test_bt.py")
+run(sys.executable, "-B", "lab/test_bt_strict.py")
 for features in ([], ["--no-default-features"]):
     run("cargo", "build", "--workspace", "--frozen", *features)
     tests = subprocess.run(["cargo", "test", "--workspace", "--frozen", *features],

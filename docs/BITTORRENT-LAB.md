@@ -50,6 +50,8 @@ The seed and reference client implement fixed transcripts. The [uTP](https://www
 
 ## Evidence and next gate
 
+See the [strict libtorrent follow-up](BITTORRENT-STRICT.md) for the guarded path under #31.
+
 See the [BT-11 candidate results](BITTORRENT-SCREEN.md) for the separate live exercise and its admission failures.
 
 Windows 11 x64 (Python 3.13.11) and Ubuntu 22.04 under WSL (Python 3.10.12) reproduced the inventory and passed corruption and observer controls. Two consecutive isolated Ubuntu runs observed 2, 2, 2 and 4 distinct destinations respectively. The desktop CI suite covers offline inputs and simulated observations. The live namespace test is separate.

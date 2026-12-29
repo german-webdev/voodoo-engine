@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from bt_generate import build
+from bt_strict import inspect, match_info, topics
 from bt_isolated import DESTINATIONS, observe
 from bt_screen import observe as observe_candidate
 from bt_verify import decode, expected, inventory, magnets, verify
@@ -17,6 +18,10 @@ class Corpus(unittest.TestCase):
             root = Path(work) / "inputs"
             build(root, full=True)
             record = inventory(root)
+            for path in root.glob("*.torrent"):
+                layout = inspect(path.read_bytes()).layout
+                for magnet in root.glob(path.stem+"*.magnet"):
+                    self.assertEqual(match_info(layout.info, topics(magnet.read_bytes())), layout)
             self.assertEqual(len(list(root.glob("*.torrent"))), 20)
             self.assertEqual(len(list(root.glob("*.magnet"))), 46)
             self.assertEqual(sha256(record).hexdigest(),

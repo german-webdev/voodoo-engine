@@ -1,0 +1,222 @@
+"""Independent TCP seed and byte checks for the guarded libtorrent candidate."""
+from functools import partial
+from hashlib import sha1, sha256
+from pathlib import Path
+import socket
+from struct import unpack
+import sys
+import tempfile
+
+from bt_generate import build
+from bt_isolated import DESTINATIONS, guard, run
+from bt_screen import WHEEL_MODULE, process
+from bt_verify import P, decode, expected, inventory, require
+from bt_wire import HEADER, SEED, bencode, send, take
+
+
+def seed(listener, done, top, files, events, wd, fault):
+    meta = top[b"info"]
+    info = bencode(meta)
+    topics = set()
+    if b"pieces" in meta:
+        topics.add(sha1(info).digest())
+    if b"meta version" in meta:
+        topics.add(sha256(info).digest()[:20])
+        data = b"".join(v.ljust((len(v)+P-1)//P*P, b"\0") for v in files.values())
+    else:
+        data = b"".join(files.values())
+    count = (len(data)+P-1)//P
+    bits = ((1 << count)-1) << (-count % 8)
+    while not done.done():
+        try:
+            sock, _ = listener.accept()
+        except socket.timeout:
+            continue
+        with sock:
+            sock.settimeout(8)
+            hello = take(sock, 68)
+            require(hello[:20] == HEADER and hello[28:48] in topics, "peer identity")
+            ext = bytearray(8)
+            ext[5] = 16
+            if len(topics) == 2:
+                ext[7] = hello[27] & 16
+            sock.sendall(HEADER + ext + hello[28:48] + SEED)
+            send(sock, b"\x05" + bits.to_bytes((count+7)//8, "big"))
+            send(sock, b"\x14\0" + bencode({b"m": {b"ut_metadata": 3}, b"metadata_size": len(info)}))
+            send(sock, b"\1")
+            channel = None
+            while sock.recv(1, socket.MSG_PEEK):
+                size, = unpack("!I", take(sock, 4))
+                require(size <= 65536, "wire frame")
+                msg = take(sock, size)
+                if msg.startswith(b"\x14\0"):
+                    channel = decode(msg[2:])[b"m"][b"ut_metadata"]
+                elif msg.startswith(b"\x14\3"):
+                    query = decode(msg[2:])
+                    i = query[b"piece"]
+                    require(query[b"msg_type"] == 0 and 0 <= i*16384 < len(info), "metadata")
+                    part = info[16384*i:16384*(i+1)]
+                    if fault == "bad-info":
+                        part = bytes(len(part))
+                    send(sock, bytes([20, channel]) + bencode(
+                        {b"msg_type": 1, b"piece": i + (fault == "wrong-index"),
+                         b"total_size": len(info) + (fault == "wrong-size")}) + part)
+                    events.append("metadata")
+                elif msg.startswith(b"\x15"):
+                    key, layer = next(iter(top[b"piece layers"].items()))
+                    blocks = len(layer)//32
+                    width = 1 << (blocks-1).bit_length()
+                    require(msg[1:33] == key and unpack("!IIII", msg[33:]) ==
+                            (4, 0, width, width.bit_length()-2), "proof query")
+                    if fault == "recover" and "drop" not in events:
+                        events.append("drop")
+                        break
+                    if fault == "cancel":
+                        (wd / "cancel").touch()
+                        events.append("cancel")
+                        break
+                    blank = bytes(32)
+                    for _ in range(4):
+                        blank = sha256(blank*2).digest()
+                    reply = layer + blank*(width-blocks)
+                    bad = fault == "bad-proof" or (fault == "recover" and "bad" not in events)
+                    if bad:
+                        reply = bytes([reply[0] ^ 1]) + reply[1:]
+                    if fault == "short-proof":
+                        reply = reply[:-1]
+                        bad = True
+                    events.append("bad" if bad else "proof")
+                    send(sock, b"\x16" + msg[1:] + reply)
+                elif msg.startswith(b"\6"):
+                    require((wd / "selected").exists(), "early payload")
+                    if "metadata" in events and top.get(b"piece layers"):
+                        require("proof" in events, "payload before good proof")
+                    index, start, n = unpack("!III", msg[1:])
+                    offset = index*P+start
+                    block = data[offset:offset+n]
+                    require(0 < n <= 16384 and start+n <= P and len(block) == n, "block")
+                    send(sock, b"\7" + msg[1:9] + block)
+                    events.append("block")
+                elif msg.startswith(b"\7"):
+                    raise ValueError("unexpected upload")
+
+
+def trial(command, raw, top, files, fault="", restart=False):
+    magnet = raw.startswith(b"magnet:")
+    reject = fault in ("invalid", "conflict", "bad-info", "bad-proof", "cancel",
+                       "wrong-index", "wrong-size", "short-proof")
+    with tempfile.TemporaryDirectory() as work:
+        wd = Path(work)
+        output = wd / "payload"
+        output.mkdir()
+        (wd / "input").write_bytes(raw)
+        for again in ([False, True] if restart else [False]):
+            if again:
+                (wd / "selected").unlink()
+                with (output / "ve-edge/tail").open("r+b") as f:
+                    f.truncate(P)
+            server = partial(seed, fault="" if again else fault)
+            answer, events = process(command, wd, top, files, fault != "invalid", server=server, timeout=120)
+            require(("metadata" in events) == (magnet and fault != "invalid"), "metadata trace")
+            if reject:
+                require(answer == ["cancelled" if fault == "cancel" else "rejected"] and
+                        "block" not in events and not (wd / "selected").exists() and
+                        not list(output.iterdir()), "unexpected admission")
+                if fault in ("bad-proof", "short-proof"):
+                    require(events.count("bad") == 3, "missing bad proof")
+                if fault == "cancel":
+                    require(events.count("cancel") == 1, "cancel ignored")
+                print(fault, "refused", flush=True)
+                return
+            envelope = {k: v for k, v in top.items() if k in (b"info", b"piece layers")}
+            digest = sha256(bencode(envelope) if magnet else raw).hexdigest()
+            subset = ["subset", sha256(list(files.values())[1]).hexdigest()] if len(files) > 1 else []
+            require(answer == ["admitted", digest, *subset, "staged"], "selection or input mismatch")
+            require("block" in events, "missing transfer")
+            if magnet and top.get(b"piece layers"):
+                proofs = [e for e in events if e in ("drop", "bad", "proof")]
+                require(proofs == (["drop", "bad", "proof"] if fault == "recover" and not again
+                                   else ["proof"]), "proof sequence")
+            name = top[b"info"][b"name"].decode()
+            require(expected(wd, name) == files, "payload mismatch")
+            print("restart" if again else "complete", events.count("block"), "blocks",
+                  events.count("proof"), "proofs", flush=True)
+
+
+def suite(root, command):
+    for name in ("ve-edge", "ve-set"):
+        files = expected(root, name)
+        for kind in ("hybrid", "v2", "v1"):
+            base = name + "-" + kind + "-open"
+            torrent = root / (base + ".torrent")
+            top = decode(torrent.read_bytes())
+            proof = bool(top.get(b"piece layers"))
+            for source in [torrent, *sorted(root.glob(base + "*.magnet"))]:
+                print(source.name, end=" ", flush=True)
+                recover = proof and source != torrent
+                trial(command, source.read_bytes(), top, files, "recover" if recover else "",
+                      restart=name == "ve-edge")
+    for name, formats in (("ve-large.bin", ("v1", "v2", "hybrid")), ("ve-meta.bin", ("v1",))):
+        files = expected(root, name)
+        for kind in formats:
+            path = root / f"{name}-{kind}-open.torrent"
+            top = decode(path.read_bytes())
+            for source in (path, path.with_suffix(".magnet")):
+                print(source.name, end=" ", flush=True)
+                trial(command, source.read_bytes(), top, files)
+    base = root / "ve-edge-hybrid-open.torrent"
+    top = decode(base.read_bytes())
+    files = expected(root, "ve-edge")
+    uri = base.with_suffix(".magnet").read_bytes()
+    for fault in ("cancel", "bad-proof", "bad-info", "wrong-index", "wrong-size", "short-proof"):
+        trial(command, uri, top, files, fault)
+    trial(command, uri[:-64] + b"1"*64, top, files, "conflict")
+    trial(command, uri + b"&xt=urn:btih:" + b"0"*40, top, files, "invalid")
+    for kind in ("hybrid", "v2"):
+        small = decode((root / f"ve-set-{kind}-open.torrent").read_bytes())
+        del small[b"piece layers"]
+        print(kind, "no layer needed", end=" ", flush=True)
+        trial(command, bencode(small), small, expected(root, "ve-set"))
+    trial(command, base.read_bytes()+b"e", top, files, "invalid")
+    trial(command, b"d4:info" + bencode(top[b"info"]) + base.read_bytes()[1:], top, files, "invalid")
+    for fault in ("missing", "corrupt", "root", "tree", "padding", "order", "path"):
+        bad = decode(base.read_bytes())
+        meta = bad[b"info"]
+        if fault == "missing":
+            del bad[b"piece layers"]
+        elif fault == "corrupt":
+            layers = bad[b"piece layers"]
+            key, = layers
+            layers[key] = bytes(len(layers[key]))
+        elif fault == "root":
+            del meta[b"file tree"][b"tail"][b""][b"pieces root"]
+        elif fault == "tree":
+            meta[b"file tree"][b"other"] = meta[b"file tree"].pop(b"tail")
+        elif fault == "padding":
+            meta[b"files"][2][b"length"] -= 1
+        elif fault == "path":
+            meta[b"name"] = b".."
+        else:
+            meta[b"files"].reverse()
+        print(fault, end=" ", flush=True)
+        trial(command, bencode(bad), top, files, "invalid")
+
+
+if __name__ == "__main__":
+    guard()
+    wheel = Path(sys.argv[1]).resolve()
+    module, = (wheel / "libtorrent").glob("*.so")
+    pins = {(3, 10): WHEEL_MODULE,
+            (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
+    require(sha256(module.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]),
+            "unrecognized wheel")
+    cmd = [sys.executable, "-B", str(Path(__file__).with_name("bt_adapter.py")), str(module),
+           pins[sys.version_info[:2]]]
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = Path(tmp) / "inputs"
+        build(inputs, full=True)
+        require(sha256(inventory(inputs)).hexdigest() ==
+                "a1314ba93a7d2d233bc89fd2e09149f2ae28aa7d0e7dcd42893e123eb03ec09a", "corpus")
+        for scenario in DESTINATIONS:
+            run(inputs, scenario)
+        suite(inputs, cmd)
