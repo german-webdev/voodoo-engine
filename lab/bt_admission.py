@@ -32,6 +32,9 @@ def frames(sock, events):
     while True:
         try:
             chunk = sock.recv(65540)
+        except TimeoutError:
+            require(not pending, "partial frame at timeout")
+            raise
         except ConnectionResetError:
             if pending or sys.platform != "win32" or "block" not in events[start:]:
                 raise

@@ -14,7 +14,7 @@ from bt_network import observe
 from bt_sources import tls_contexts
 from bt_utp import origin, relay
 from bt_verify import P, decode, expected, require
-from bt_wire import bencode
+from bt_wire import HEADER, SEED, bencode, send, take
 
 
 def bind(stack, host, port, udp=False):
@@ -143,6 +143,51 @@ def node(sock, done, topic, port, timeline, token):
         sock.sendto(bencode({b"t": q[b"t"], b"y": b"r", b"r": body}), address)
 
 
+def challenge(listener, done, top, files, events, wd, requested, seed):
+    """Offer one piece, express interest, then request a verified block while choked."""
+    from bt_admission import frames
+    data = b"".join(files.values())
+    topic = sha1(bencode(top[b"info"])).digest()
+    while not done.done():
+        try:
+            sock, _ = listener.accept()
+        except TimeoutError:
+            continue
+        with sock:
+            sock.settimeout(8)
+            hello = take(sock, 68)
+            require(hello[:20] == HEADER and hello[28:48] == topic, "challenge topic")
+            sock.sendall(HEADER+bytes(8)+topic+SEED)
+            for msg in (b"\5\x80", b"\1", b"\2"):
+                send(sock, msg)
+            blocks = set()
+            messages = frames(sock, events)
+            for msg in messages:
+                require(msg[:1] not in (b"\1", b"\7"), "unexpected upload permission")
+                if msg[:1] == b"\6":
+                    index, start, n = unpack("!III", msg[1:])
+                    require(index == 0 and n == 16384 and start < P and start % n == 0, "challenge request")
+                    requested.add(index)
+                    send(sock, b"\7"+msg[1:9]+data[start:start+n])
+                    blocks.add(start)
+                    events.append("block")
+                if msg == b"\4"+bytes(4):
+                    require(len(blocks) == P//16384, "unverified challenge")
+                    send(sock, b"\2")
+                    send(sock, b"\6"+pack("!III", 0, 0, 16384))
+                    events.append("challenge")
+                    sock.settimeout(1)
+                    try:
+                        for extra in messages:
+                            require(extra[:1] not in (b"\1", b"\7"), "payload leak")
+                    except TimeoutError:
+                        pass
+                    break
+        break
+    require("challenge" in events, "absent upload challenge")
+    seed(listener, done, top, files, events, wd, "", requested)
+
+
 def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.0.0.1",
           private=False, magnet=False, token=b"verified"):
     guard()
@@ -236,6 +281,9 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
                 allowed.add(("TCP", "connect", host, 19204))
                 for port, fault in ((19203, "corrupt-peer"), (19204, "repair-peer")):
                     jobs.append(pool.submit(seed, listen(port), done, top, files, events, wd, fault, requested))
+            elif scenario == "choked":
+                jobs.append(pool.submit(challenge, listen(19203), done, top, files, events, wd,
+                                        requested, seed))
             elif scenario != "utp":
                 jobs.append(pool.submit(seed, listen(19203), done, top, files, events, wd,
                                         "recheck" if resume else "", requested))
@@ -313,6 +361,7 @@ def suite(cmd, inspector, inputs, seed, check_subset):
     run("v1", "mixed")
     run("v1", "loss")
     run("v1", "repair")
+    run("v1", "choked")
     from bt_generate import generate
     from verify import blocks
     kinds = ("v1", "v2", "hybrid")
