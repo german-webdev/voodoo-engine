@@ -3,7 +3,7 @@
 set -euo pipefail
 test "$(id -u)" != 0
 outage=0
-variants=(Outage Pause)
+variants=(Outage Pause Timer)
 scratch=
 if (( $# )); then
     test "$#" = 1 && test "$1" = --outage || exit 2
@@ -78,6 +78,9 @@ test "$(grep -c '^Read-only lab .* passed$' "$work/results")" = 16
 test "$(grep -c '^Consent lab 120 seconds passed$' "$work/results")" = 1
 for kind in v1 v2 hybrid; do
     if (( outage )); then
+        pattern="^Timer return $kind ms [0-9]+ [0-9]+$"
+        test "$(grep -Ec "$pattern" "$work/results")" = 1
+        grep -E "$pattern" "$work/results"
         for variant in "${variants[@]}"; do
             pattern="^$variant lab $kind ms ([0-9]+ ){7}retries 4 passed$"
             test "$(grep -Ec "$pattern" "$work/results")" = 1

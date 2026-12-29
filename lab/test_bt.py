@@ -113,6 +113,17 @@ class Corpus(unittest.TestCase):
         self.assertEqual(clock.sample(38, False, 0, 16, 0), "none")
         self.assertTrue(clock.probe(40))
 
+    def test_delayed_probe_cannot_shorten_backoff(self):
+        from bt_worker import Outage
+        clock = Outage()
+        clock.sample(0, False, 0, 100, 100)
+        self.assertTrue(clock.probe(2))
+        clock.dispatched(4.15)
+        self.assertFalse(clock.probe(6.15))
+        self.assertTrue(clock.probe(8.16))
+        self.assertEqual(clock.sample(30, False, 0, 100, 100), "after_progress")
+        self.assertEqual(clock.sample(60, False, 0, 100, 100), "waiting_peers")
+
     def test_outage_clocks(self):
         from bt_worker import Outage
         clock = Outage()

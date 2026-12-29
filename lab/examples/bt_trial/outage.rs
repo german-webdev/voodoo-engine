@@ -10,6 +10,7 @@ const PREFIX: u64 = 8 << 20;
 
 pub enum Case {
     Loss,
+    Timer,
     Pause,
     Disk(PathBuf),
 }
@@ -161,7 +162,11 @@ pub fn trial(
                     break;
                 }
             }
-            State::WaitingPeers if stalled.is_some() && matches!(case, Case::Loss) => break,
+            State::WaitingPeers
+                if stalled.is_some() && matches!(case, Case::Loss | Case::Timer) =>
+            {
+                break;
+            }
             State::LocalLimited if stalled.is_some() && matches!(case, Case::Disk(_)) => break,
             _ => return Err(Error::Unconfirmed),
         }
@@ -191,21 +196,27 @@ pub fn trial(
     finish(slot, 0)?;
     File::create_new("finished").map_err(|_| Error::Storage)?;
 
-    // The supervisor signals availability, never a peer address. Only the new
-    // grant's approved tracker can supply an endpoint.
-    while !Path::new("available")
-        .try_exists()
-        .map_err(|_| Error::Storage)?
-    {
-        tick(prefix, 125)?;
-    }
-    // A referral cannot clear a user pause or restore disk credit.
-    if !matches!(case, Case::Loss) {
-        while !Path::new("resume")
+    if matches!(case, Case::Timer) {
+        // No incoming signal. Retry through the queue one minute after
+        // releasing the previous grant, consulting only the approved tracker.
+        while handed.elapsed() < Duration::from_secs(60) {
+            tick(prefix, 125)?;
+        }
+    } else {
+        while !Path::new("available")
             .try_exists()
             .map_err(|_| Error::Storage)?
         {
-            tick(prefix, 132)?;
+            tick(prefix, 125)?;
+        }
+        // A referral cannot clear a user pause or restore disk credit.
+        if !matches!(case, Case::Loss) {
+            while !Path::new("resume")
+                .try_exists()
+                .map_err(|_| Error::Storage)?
+            {
+                tick(prefix, 132)?;
+            }
         }
     }
     let ready = Instant::now();

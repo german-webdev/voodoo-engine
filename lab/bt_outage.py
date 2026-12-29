@@ -31,10 +31,10 @@ def fixture(inputs, name, kind, port):
 
 
 class Witness(Listener):
-    def __init__(self, stack, port, wd, roles, role, events):
+    def __init__(self, stack, port, wd, roles, role, events, timer=None):
         super().__init__(bind(stack, HOST, port), roles[role][1], HOST)
         self.wd, self.roles, self.role = wd, roles, role
-        self.events, self.port = events, port
+        self.events, self.port, self.timer = events, port, timer
 
     def accept(self):
         conn, peer = self.sock.accept()
@@ -44,6 +44,12 @@ class Witness(Listener):
                 require((self.wd/"released").exists() and not (self.wd/"finished").exists(),
                         "second task outside slot")
                 role = 1
+            elif self.timer is not None and (self.wd/"paused").exists():
+                # This timestamp never crosses the supervisor boundary.
+                elapsed = monotonic()-self.timer["ready"]
+                require(0 <= elapsed < 5, "unexpected retry after release")
+                self.timer.setdefault(self.port, elapsed)
+                role = 2
             elif (self.wd/"resume").exists():
                 role = 2
             else:
@@ -136,6 +142,8 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
             sleep(.005)
         connected(sock)
     start = monotonic()
+    if case == "Timer":
+        listener.timer["ready"] = start+120
     stalled = released = imposed = None
     filler = payload.parent/"filler"
     retries = []
@@ -143,7 +151,7 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
         if stalled is None and (wd/"stalled").exists():
             stalled = monotonic()
             require(stalled-last_send >= 30 and stalled-start < 31, "stall timing")
-        if case != "Outage" and imposed is None and monotonic()-start >= 40:
+        if case in ("Pause", "Disk") and imposed is None and monotonic()-start >= 40:
             require(stalled is not None and not (wd/"paused").exists(), "premature pause")
             imposed = monotonic()
             if case == "Disk":
@@ -164,13 +172,13 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
         conn.close()
         retries.append(monotonic()-start)
     require(stalled is not None and released is not None, "missing release")
-    if case == "Outage":
+    if case in ("Outage", "Timer"):
         require(60 <= released < 61, "release timing")
     else:
         require(imposed is not None and 40 <= released < 43, "intervention timing")
     require((wd/"finished").exists(), "missing second transfer")
     require(not done.done(), "premature exit")
-    if case != "Outage":
+    if case in ("Pause", "Disk"):
         (wd/"available").touch(exist_ok=False)
         # Keep the seed available across the paused interval. Do not infer
         # resumption from a timeout or from seeing an approved referral.
@@ -179,16 +187,19 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
             require(disk_usage(payload).free < B, "pressure lost")
             filler.unlink()
             require(disk_usage(payload).free >= 64 << 20, "credit not restored")
-    (wd/"resume").touch(exist_ok=False)
+    if case != "Timer":
+        (wd/"resume").touch(exist_ok=False)
     if case == "Outage":
         (wd/"available").touch(exist_ok=False)
     require(len(retries) == 4 and all(offset-.1 <= actual < offset+2 for offset, actual in
                                      zip((2, 6, 14, 30), retries)), f"retry schedule {retries}")
+    for delay, before, actual in zip((2, 4, 8, 16), [0, *retries[:-1]], retries):
+        require(actual-before >= delay-.1, "short retry interval")
     return len(retries)
 
 
 def trial(cmd, inputs, seed, kind, case="Outage"):
-    require(case in ("Outage", "Pause", "Disk"), "unknown outage case")
+    require(case in ("Outage", "Pause", "Disk", "Timer"), "unknown outage case")
     guard()
     name, other = "ve-large.bin", "ve-policy.bin"
     large = expected(inputs, name)
@@ -200,7 +211,11 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         for key, top in (("input", main), ("second", queued)):
             (wd/key).write_bytes(bencode(top))
         root, options = wd, ["--outage"]
-        if case == "Disk":
+        timer = None
+        if case == "Timer":
+            timer = {}
+            options = ["--outage-timer"]
+        elif case == "Disk":
             volume = Path(os.environ["VE_BT_SCRATCH"])
             scratch_volume(volume, wd)
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=volume)))
@@ -215,7 +230,7 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         allowed = set().union(*(dest for dest, _ in roles))
         done, events, jobs = Future(), [], []
         served, requested, resumed, transferred = set(), set(), [], []
-        listener = Witness(stack, 19203, wd, roles, 0, events)
+        listener = Witness(stack, 19203, wd, roles, 0, events, timer)
         def outage():
             retries = interrupt(listener, topic, large[name.encode()], wd, done, served, case, root/"payload")
             seed(listener, done, main, large, resumed, wd, "recheck", requested)
@@ -224,7 +239,7 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         try:
             for role, key in enumerate((topic, second)):
                 port = 19082+role
-                http = Witness(stack, port, wd, roles, role, events)
+                http = Witness(stack, port, wd, roles, role, events, timer)
                 jobs.append(pool.submit(tracker, http, done, key, port, 19203+role, events))
             jobs.append(pool.submit(seed, Witness(stack, 19204, wd, roles, 1, events), done,
                                     queued, small, transferred, wd, None, set()))
@@ -244,9 +259,14 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         require(len(answer) == 8 and answer[0] == "outage" and all(v.isdecimal() for v in answer[1:]),
                 "missing outage timings")
         stall, waiting, drain, grant, discovery, piece, total = map(int, answer[1:])
-        lower, upper = (60000, 61000) if case == "Outage" else (40000, 43000)
+        if timer is not None:
+            require(not (wd/"available").exists() and not (wd/"resume").exists()
+                    and timer[19082] <= timer[19203], "timer received a wakeup")
+            print("Timer return", kind, "ms", int(timer[19082]*1000), int(timer[19203]*1000), flush=True)
+        automatic = case in ("Outage", "Timer")
+        lower, upper = (60000, 61000) if automatic else (40000, 43000)
         require(29000 <= stall < 31000 and lower <= waiting <= waiting+drain < upper
-                and total >= (120000 if case == "Outage" else 122000), "outage thresholds")
+                and total >= (120000 if automatic else 122000), "outage thresholds")
         print(case, "lab", kind, "ms", stall, waiting, drain, grant, discovery, piece,
               total, "retries", retries, "passed", flush=True)
 
@@ -257,3 +277,4 @@ def suite(cmd, inputs, seed):
             trial(cmd, inputs, seed, kind, "Disk")
         trial(cmd, inputs, seed, kind)
         trial(cmd, inputs, seed, kind, "Pause")
+        trial(cmd, inputs, seed, kind, "Timer")

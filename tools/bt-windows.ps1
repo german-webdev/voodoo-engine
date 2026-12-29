@@ -92,7 +92,10 @@ try {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
-            foreach ($variant in 'Outage', 'Pause', 'Disk') {
+            $timer = @($report -cmatch "^Timer return $kind ms [0-9]+ [0-9]+$")
+            if ($timer.Count -ne 1) { throw 'Incomplete timer return trial' }
+            $timer[0]
+            foreach ($variant in 'Outage', 'Pause', 'Disk', 'Timer') {
                 $outage = @($report -cmatch "^$variant lab $kind ms ([0-9]+ ){7}retries 4 passed$")
                 if ($outage.Count -ne 1) { throw 'Incomplete outage trial' }
                 $outage[0]

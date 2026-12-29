@@ -147,6 +147,12 @@ class Outage:
         # Only useful data resets the backoff. Handshakes can be short-lived.
         return (2, 4, 8, 16, 30, 60)[min(self.attempt, 5)]
 
+    def dispatched(self, now):
+        # A queued candidate is not a connection. Anchor subsequent delays
+        # to the observed outgoing attempt, including a failed handshake.
+        if self.absent is not None and self.attempt:
+            self.retry = max(self.retry, now + self.delay())
+
     def probe(self, now):
         if self.absent is None or now < self.retry:
             return False
@@ -431,13 +437,22 @@ def serve(admitted):
                         blocked = lt.ip_filter()
                         blocked.add_rule(host, host, 1)
                         session.set_ip_filter(blocked)
+                    if any(isinstance(a, lt.peer_connect_alert) for a in alerts):
+                        outage.dispatched(now)
                     probe = not status.num_peers and stall != "waiting_peers" and outage.probe(now)
                 if running and not done and waiting is None and not status.num_peers and probe:
                     if source.candidates:
                         peer = source.candidates.pop(0)
-                    if outage is not None:
+                    if outage is not None and peer is not None:
+                        # connect_peer queues a candidate. Queue while drained so
+                        # the resume boost can dispatch it immediately instead
+                        # of waiting for the session's periodic peer scan.
+                        pause_and_flush(lt, session, handle)
                         session.set_ip_filter(lt.ip_filter())
-                    connect(peer)
+                        connect(peer)
+                        handle.resume()
+                    else:
+                        connect(peer)
                     retry = time.monotonic()+1
                 reply(verified=sum(progress[indices[i]] for i in observed),
                       peers=peers, uploaded=source.uploaded, done=done,

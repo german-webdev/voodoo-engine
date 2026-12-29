@@ -110,8 +110,9 @@ fn trial() -> Result<(), Error> {
         .map_err(|_| Error::Storage)?;
     match mode.as_deref().and_then(|p| p.to_str()) {
         Some("--idle") => return outage::idle(&mut backend, &limits, &raw),
-        Some("--outage" | "--outage-pause" | "--outage-disk") => {
+        Some("--outage" | "--outage-pause" | "--outage-disk" | "--outage-timer") => {
             let case = match mode.as_deref().and_then(|p| p.to_str()) {
+                Some("--outage-timer") => outage::Case::Timer,
                 Some("--outage-pause") => outage::Case::Pause,
                 Some("--outage-disk") => outage::Case::Disk(args.next().ok_or(Error::Invalid)?),
                 _ => outage::Case::Loss,
