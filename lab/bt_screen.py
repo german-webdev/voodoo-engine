@@ -22,7 +22,19 @@ TRACE = ("%network,write,writev,sendfile,splice,vmsplice,io_uring_setup,io_uring
 WHEEL_MODULE = "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87"
 
 
-def observe(lines, peer):
+class ObservedListener:
+    def __init__(self, listener):
+        self.listener = listener
+        self.ports = set()
+
+    def accept(self):
+        conn, (host, port) = self.listener.accept()
+        require(host == "127.0.0.1", "unexpected peer address")
+        self.ports.add(port)
+        return conn, (host, port)
+
+
+def observe(lines, peer, accepted=()):
     # -ff returns per-thread logs in arbitrary order. A TCP write can show
     # only a socket inode on hosts without full endpoint diagnostics.
     connected_ids = set()
@@ -49,10 +61,16 @@ def observe(lines, peer):
             identity = re.match(r'\w+\(\d+<TCP:\[([1-9]\d*)\]>', line)
             if identity:
                 written_ids.add(identity[1])
-            explicit = re.match(r'\w+\(\d+<TCP:\[127.0.0.1:\d+->127.0.0.1:19200\]>', line)
-            require(peer and (explicit or identity)
-                    and (call != "sendto" or "NULL, 0)" in line)
-                    and (call != "sendmsg" or "msg_name=NULL" in line), "unexpected write: " + call)
+            explicit = re.match(r'\w+\(\d+<TCP:\[127\.0\.0\.1:\d+->127\.0\.0\.1:19200\]>', line)
+            local = re.match(r'\w+\(\d+<TCP:\[127\.0\.0\.1:(\d+)\]>', line)
+            if local:
+                require(int(local[1]) in accepted, "unobserved source port")
+            if not (peer and (explicit or identity or local)):
+                kind = next((name for name in ("TCP", "UDP", "NETLINK", "UNIX")
+                             if "<" + name + ":[" in line), "unknown")
+                raise ValueError("unexpected " + kind + " " + call)
+            require(call != "sendto" or "NULL, 0)" in line, "unexpected datagram target")
+            require(call != "sendmsg" or "msg_name=NULL" in line, "unexpected message target")
         elif call == "socket":
             require(re.match(r"socket\(AF_INET6?, SOCK_(STREAM|DGRAM)", line) or
                     "socket(AF_UNIX, SOCK_DGRAM" in line or
@@ -161,12 +179,14 @@ def process(command, wd, top, files, peer, *, server=serve, timeout=18):
                 "timeout", "-k", "2", str(timeout), observer, "-ff", "-yy", "-s", "0",
                 "-o", str(Path(traces) / "trace"), "-e", "trace=" + TRACE, *command],
                 cwd=wd, env=env, stdout=subprocess.PIPE, text=True, check=True)
-            server(listener, result, top, files, events, wd)
+            witness = ObservedListener(listener)
+            server(witness, result, top, files, events, wd)
             answer = result.result().stdout.split()
         logs = [p.read_text().splitlines() for p in Path(traces).glob("trace.*")]
         require(logs and all(log and log[-1] == "+++ exited with 0 +++" for log in logs),
                 "incomplete thread trace")
-        observe((line for log in logs for line in log), peer)
+        require(bool(witness.ports) == peer, "missing independent connection evidence")
+        observe((line for log in logs for line in log), peer, witness.ports)
         return answer, events
 
 

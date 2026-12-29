@@ -78,7 +78,9 @@ class Corpus(unittest.TestCase):
         observe_candidate([connect, write, exit_ok], True)
         inode = 'writev(5<TCP:[44]>, [], 1) = 1'
         observe_candidate([inode, connect, exit_ok], True)
-        for bad in (inode.replace("44", "45"), inode.replace("TCP", "UDP"),
+        bound = write.replace("->127.0.0.1:19200", "")
+        observe_candidate([connect, bound, exit_ok], True, {32100})
+        for bad in (bound, inode.replace("44", "45"), inode.replace("TCP", "UDP"),
                     'sendto(5<TCP:[44]>, "", 0, 0, {sa_family=AF_INET}, 16) = 0',
                     connect.replace("19200", "53"), connect.replace("127.0.0.1", "192.0.2.1"),
                     write.replace("19200", "53"), write.replace("TCP", "UDP"),
