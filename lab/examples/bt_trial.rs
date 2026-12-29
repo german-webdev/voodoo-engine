@@ -109,6 +109,7 @@ fn trial() -> Result<(), Error> {
         })
         .map_err(|_| Error::Storage)?;
     match mode.as_deref().and_then(|p| p.to_str()) {
+        Some("--idle") => return outage::idle(&mut backend, &limits, &raw),
         Some("--outage") => return outage::trial(&mut backend, &limits, &raw),
         Some("--silence") => return privacy::silence(&mut backend, &limits, &raw),
         Some("--parallel") => return privacy::concurrent(&mut backend, &limits, &raw),

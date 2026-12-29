@@ -59,7 +59,7 @@ Require all 16 [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding)
 
 Run the [privacy trials](BITTORRENT-RUST.md#magnet-consent-and-parallel-transfers). Require an empty ETW destination set and no child process for 120 seconds. Require two child lifetimes and exact destinations for each concurrent transfer. Check the tracker and DHT topics independently. Attribute both Winsock attempts and kernel traffic to the corresponding ETW process start. Require two direct children in private then public launch order. Check the empty owner set and each worker's exact destinations separately. Keep process identifiers inside the trace reader.
 
-Finish with all three [outage trials](BITTORRENT-RUST.md#losing-a-live-peer). Require separate ETW evidence for the original transfer, the queued task and the new epoch. The three interruptions add at least six minutes per desktop.
+Finish with all three [outage trials](BITTORRENT-RUST.md#losing-a-live-peer). Require separate ETW evidence for the original transfer, the queued task and the new epoch. Also require three [initial stall cases](BITTORRENT-RUST.md#initial-stalls) per format. The three interruptions and nine idle cases add at least ten minutes per desktop.
 
 ## Observations
 

@@ -331,3 +331,5 @@ if __name__ == "__main__":
             if os.environ.get("VE_BT_OUTAGE") == "1":
                 from bt_outage import suite as outage
                 outage(cmd, inputs, seed)
+                from bt_idle import suite as idle
+                idle(cmd, inputs, seed)

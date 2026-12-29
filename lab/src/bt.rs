@@ -179,6 +179,9 @@ pub enum State {
 
 pub enum Stall {
     NoCandidates,
+    ConnectFailed,
+    ConnectedIdle,
+    NoUsefulPieces,
     AfterProgress,
 }
 

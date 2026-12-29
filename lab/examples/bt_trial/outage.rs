@@ -69,6 +69,42 @@ fn finish(mut session: Box<dyn Session>, previous: u64) -> Result<Instant, Error
     first.ok_or(Error::Unconfirmed)
 }
 
+pub fn idle(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(), Error> {
+    let mut slot = acquire(backend, limits, input, 1, 1)?;
+    let start = Instant::now();
+    slot.run(1)?;
+    let reason = loop {
+        let sample = slot.sample()?;
+        if sample.verified_selected != 0 {
+            return Err(Error::Unconfirmed);
+        }
+        match sample.state {
+            State::Running => {}
+            State::Stalled(Stall::ConnectFailed) => break "unanswered",
+            State::Stalled(Stall::ConnectedIdle) => break "choked",
+            State::Stalled(Stall::NoUsefulPieces) => break "empty",
+            _ => return Err(Error::Unconfirmed),
+        }
+        tick(start, 35)?;
+    };
+    let elapsed = start.elapsed().as_millis();
+    File::create_new("stalled").map_err(|_| Error::Storage)?;
+    if reason == "unanswered" {
+        slot.pause()?;
+        File::create_new("paused").map_err(|_| Error::Storage)?;
+        while !Path::new("available")
+            .try_exists()
+            .map_err(|_| Error::Storage)?
+        {
+            tick(start, 40)?;
+        }
+        slot.run(1)?;
+    }
+    finish(slot, 0)?;
+    println!("idle {reason} {elapsed}");
+    Ok(())
+}
+
 pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(), Error> {
     let mut second = Vec::new();
     File::open("second")
@@ -85,6 +121,9 @@ pub fn trial(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<(
     loop {
         let sample = slot.sample()?;
         if sample.verified_selected == PREFIX && prefix.is_none() {
+            if sample.peers != 1 {
+                return Err(Error::Unconfirmed);
+            }
             prefix = Some(Instant::now());
             File::create_new("prefix").map_err(|_| Error::Storage)?;
         }
