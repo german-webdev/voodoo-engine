@@ -2,9 +2,14 @@
 from hashlib import sha256
 from pathlib import Path
 import tempfile
+import socket
 import unittest
 
+from unittest.mock import Mock, patch
+
+from bt_admission import frames
 from bt_generate import build
+from bt_windows import observe as observe_windows
 from bt_strict import inspect, match_info, topics
 from bt_isolated import DESTINATIONS, observe
 from bt_screen import observe as observe_candidate
@@ -69,6 +74,63 @@ class Corpus(unittest.TestCase):
                 path.write_text(connect + bad)
                 with self.assertRaises(ValueError):
                     observe(path, allowed)
+
+    def test_wire_frame_boundary(self):
+        def read(*chunks):
+            sock = Mock()
+            sock.recv.side_effect = chunks
+            return frames(sock, events)
+
+        block = b"\0\0\0\1\6"
+        events = []
+        with patch("sys.platform", "win32"):
+            stream = read(block[:2], block[2:]+block, ConnectionResetError)
+            self.assertEqual(next(stream), b"\6")
+            events.append("block")
+            self.assertEqual(list(stream), [b"\6"])
+            with self.assertRaises(ConnectionResetError):
+                list(read(ConnectionResetError))
+            for part in (block[:1], block[:4]):
+                stream = read(block+part, ConnectionResetError)
+                next(stream)
+                events.append("block")
+                with self.assertRaises(ConnectionResetError):
+                    next(stream)
+                with self.assertRaises(ValueError):
+                    list(read(part, b""))
+            with self.assertRaises(ValueError):
+                list(read(b"\0\1\0\1"))
+
+    def test_windows_observer(self):
+        def target(ip, port):
+            return (b"\x02\x00" + port.to_bytes(2, "big") + socket.inet_aton(ip) + bytes(8)).hex()
+
+        host = "127.0.0.1"
+        allowed = {("TCP", "connect", host, 19200)}
+        tcp = (1018, 6, target(host, 19200))
+        packet = (12, int.from_bytes(socket.inet_aton(host), "little"), socket.htons(19200))
+        report = dict(refused=0, children=1, exits=2, attempts=[tcp], traffic=[packet])
+        observe_windows(report, allowed, False, 1)
+        for override in (dict(exits=1), dict(children=2), dict(traffic=[]),
+                         dict(attempts=[]), dict(attempts=[(1007, 6, tcp[2])]),
+                         dict(attempts=[tcp, (1018, 6, target(host, 53))]),
+                         dict(traffic=[packet, (42, *packet[1:])]),
+                         dict(traffic=[packet, (28, *packet[1:])])):
+            with self.assertRaises(ValueError):
+                observe_windows(report | override, allowed, False, 1)
+        udp = {("UDP", "connect", host, 19200)}
+        udp_report = dict(report, attempts=[(1018, 17, tcp[2])], traffic=[(42, *packet[1:])])
+        observe_windows(udp_report, udp, False, 1)
+        for changed in [(1018, 6, tcp[2]), (1007, 17, tcp[2]), (1018, 0, tcp[2])]:
+            with self.assertRaises(ValueError):
+                observe_windows(dict(udp_report, attempts=[changed]), udp, False, 1)
+        refused = [(1018, 6, target("192.0.2.1", 19200)), (1007, 17, target("192.0.2.1", 19100))]
+        negative = dict(refused=2, children=0, exits=1, attempts=refused, traffic=[])
+        observe_windows(negative, DESTINATIONS["negative"], True, 0)
+        for bad in (dict(refused=1), dict(traffic=[packet]), dict(attempts=refused[:1]),
+                    dict(attempts=[(1018, 6, address) for _, _, address in refused])):
+            with self.assertRaises(ValueError):
+                observe_windows(negative | bad, DESTINATIONS["negative"], True, 0)
 
     def test_candidate_observer(self):
         connect = ('connect(5<TCP:[44]>, {sa_family=AF_INET, sin_port=htons(19200), '

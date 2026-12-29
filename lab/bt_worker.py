@@ -50,6 +50,8 @@ def binding():
     guard()
     pins = {(3, 10): "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87",
             (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
+    if sys.platform == "win32":
+        pins = {(3, 13): "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7"}
     path = Path(sys.argv[1])
     check(sha256(path.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]), "module")
     spec = spec_from_file_location("libtorrent", path)

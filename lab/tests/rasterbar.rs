@@ -195,19 +195,20 @@ fn reject_before_opening_a_grant() {
     assert!(!missing.exists());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn reject_untrusted_existing_entries() {
     let mut b = backend();
     let m = b.inspect(RAW, &limits()).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("payload");
+    // Resolve only the test parent before creating any untrusted entry.
+    // Otherwise an alias in TEMP can mask every rejection below.
+    let parent = tmp.path().canonicalize().unwrap();
+    let root = parent.join("payload");
     std::fs::create_dir(&root).unwrap();
-    let foreign = tmp.path().join("foreign");
+    let foreign = parent.join("foreign");
     std::fs::write(&foreign, b"z").unwrap();
-    use std::os::unix::ffi::OsStrExt;
-    let invalid = tmp.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
-    std::fs::create_dir(&invalid).unwrap();
+
     let mut rejected = |root: &Path| {
         assert!(matches!(
             b.prepare(
@@ -227,15 +228,53 @@ fn reject_untrusted_existing_entries() {
             Err(Error::Storage)
         ));
     };
-    rejected(&invalid);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = tmp.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
+        std::fs::create_dir(&invalid).unwrap();
+        rejected(&invalid);
+    }
     rejected(&foreign);
     let path = root.join("x");
     std::fs::hard_link(&foreign, &path).unwrap();
     rejected(&root);
     std::fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(&foreign, &path).unwrap();
-    rejected(&root);
-    std::fs::remove_file(&path).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        std::os::unix::fs::symlink(&foreign, &path).unwrap();
+        rejected(&root);
+        std::fs::remove_file(&path).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let junction = parent.join("junction");
+        let nested = root.join("nested");
+        let outside = parent.join("outside");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for (link, target) in [(&junction, &root), (&path, &outside)] {
+            assert!(
+                std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            if link == &junction {
+                rejected(link);
+                rejected(&link.join("nested"));
+                std::fs::remove_dir(&nested).unwrap();
+            } else {
+                rejected(&root);
+            }
+            std::fs::remove_dir(link).unwrap();
+        }
+        assert!(outside.is_dir());
+    }
     std::fs::write(&path, b"zz").unwrap();
     rejected(&root);
     assert_eq!(std::fs::read(&foreign).unwrap(), b"z");

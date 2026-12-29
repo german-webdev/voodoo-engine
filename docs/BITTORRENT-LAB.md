@@ -35,7 +35,7 @@ Each set has open and private variants. The first three cover all formats. Piece
 
 ## Network admission
 
-Run `bash tools/bt.sh` from the repository root on Linux with unprivileged user and network namespaces, util-linux, iproute2, Python 3 and strace. On a Windows host use `wsl.exe -d Ubuntu-22.04 -- bash tools/bt.sh` from the same directory. This exercises the Linux network stack. Native Windows network trials require a separately verified boundary. Never run candidates on the host network. If isolation is unavailable, skip network trials and record that gap.
+Run `bash tools/bt.sh` from the repository root on Linux with unprivileged user and network namespaces, util-linux, iproute2, Python 3 and strace. On a Windows host use `wsl.exe -d Ubuntu-22.04 -- bash tools/bt.sh` from the same directory. This exercises the Linux network stack. For native Windows use the [disconnected Hyper-V trial](BITTORRENT-WINDOWS.md). Never run candidates on the host network. If isolation is unavailable, skip network trials and record that gap.
 
 Every run creates a separate network namespace with only loopback, drops the capability bounding set and uses fresh temporary profiles. The launcher checks namespace identity, interfaces and routes. Only the independent observer may admit a run. It requires the exact set of protocols, operations, addresses and ports for each case using `strace -yy`. Two TCP refusals cannot satisfy the TCP and UDP control. No DNS, public bootstrap or host firewall changes are needed.
 

@@ -166,6 +166,22 @@ def serve(listener, done, top, files, events, wd):
 def process(command, wd, top, files, peer, *, server=serve, timeout=18):
     """Trace all threads. The seed and the trace are independent witnesses."""
     guard()
+    if sys.platform == "win32":
+        from bt_windows import trace, run
+        allowed = {("TCP", "connect", "127.0.0.1", PORT)} if peer else set()
+        # Successful local sources inspect a second time for the lease collision test.
+        workers = 2 if peer and not (wd / "input").read_bytes().startswith(b"magnet:") else 1
+        with local(port=PORT) as listener, trace(allowed, workers=workers) as client:
+            listener.listen()
+            listener.settimeout(.1)
+            events = []
+            with ThreadPoolExecutor(1) as pool:
+                result = pool.submit(run, command, wd, client, timeout)
+                witness = ObservedListener(listener)
+                server(witness, result, top, files, events, wd)
+                answer = result.result()
+            require(bool(witness.ports) == peer, "missing independent connection evidence")
+        return answer, events
     observer = shutil.which("strace")
     require(observer and Path(observer).is_absolute(), "missing independent observer")
     with local(port=PORT) as listener, tempfile.TemporaryDirectory() as traces:

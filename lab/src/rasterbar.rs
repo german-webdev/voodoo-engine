@@ -453,8 +453,7 @@ impl BtBackend for Rasterbar {
 }
 
 #[cfg(target_os = "linux")]
-fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
-    use std::os::unix::fs::MetadataExt;
+fn lease(root: &Path) -> Result<fs::File> {
     if !root.is_absolute()
         || root.to_str().is_none()
         || !root.is_dir()
@@ -464,6 +463,79 @@ fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
     }
     let lock = fs::File::open(root).map_err(|_| Error::Storage)?;
     lock.try_lock().map_err(|_| Error::Blocked)?;
+    Ok(lock)
+}
+
+#[cfg(windows)]
+// '#' is outside the admitted component alphabet.
+const LEASE: &str = ".#ve31-lock";
+
+#[cfg(windows)]
+fn lease(root: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE,
+    };
+    if !root.is_absolute() || root.to_str().is_none() {
+        return Err(Error::Storage);
+    }
+    for dir in root.ancestors() {
+        let info = dir.symlink_metadata().map_err(|_| Error::Storage)?;
+        if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::Storage);
+        }
+    }
+    let full = root.canonicalize().map_err(|_| Error::Storage)?;
+    let normal = full
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .ok_or(Error::Storage)?;
+    if !matches!(normal.as_bytes().get(1..3), Some(b":\\"))
+        || (full != root && root != Path::new(normal))
+    {
+        return Err(Error::Storage);
+    }
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(root.join(LEASE))
+        .map_err(|e| {
+            if matches!(e.raw_os_error(), Some(5 | 32 | 80 | 183)) {
+                Error::Blocked
+            } else {
+                Error::Storage
+            }
+        })
+}
+
+#[cfg(windows)]
+fn single_link(path: &Path, _: &fs::Metadata) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the live file owns the handle and info is an aligned output buffer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    ok != 0 && info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+#[cfg(target_os = "linux")]
+fn single_link(_: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
+    let lock = lease(root)?;
     // Only the supervisor can create or mutate the disposable tree.
     let mut permitted = HashMap::new();
     for file in &manifest.files {
@@ -478,10 +550,25 @@ fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).map_err(|_| Error::Storage)? {
             let path = entry.map_err(|_| Error::Storage)?.path();
+            #[cfg(windows)]
+            if path == root.join(LEASE) {
+                continue;
+            }
             let meta = path.symlink_metadata().map_err(|_| Error::Storage)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+                {
+                    return Err(Error::Storage);
+                }
+            }
             match permitted.get(&path) {
                 Some(None) if meta.is_dir() => dirs.push(path),
-                Some(Some(n)) if meta.is_file() && meta.nlink() == 1 && meta.len() <= *n => (),
+                Some(Some(n))
+                    if meta.is_file() && single_link(&path, &meta) && meta.len() <= *n => {}
                 _ => return Err(Error::Storage),
             }
         }
@@ -489,9 +576,23 @@ fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
     Ok(lock)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn claim(_: &Path, _: &Manifest) -> Result<fs::File> {
     Err(Error::Unsupported)
+}
+
+#[cfg(windows)]
+#[test]
+fn exclusive_grant_until_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    // TEMP can use a short alias or different casing. The supervisor must
+    // grant the actual new directory, without relaxing the lease checks.
+    let root = dir.path().canonicalize().unwrap();
+    let lock = lease(&root).unwrap();
+    assert!(matches!(lease(&root), Err(Error::Blocked)));
+    drop(lock);
+    assert!(!root.join(LEASE).exists());
+    drop(lease(&root).unwrap());
 }
 
 struct Active {

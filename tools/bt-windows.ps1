@@ -1,0 +1,68 @@
+# Run on a Hyper-V host against a disposable, disconnected Windows desktop.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][Guid]$VMId,
+    [Parameter(Mandatory)][PSCredential]$Credential,
+    [Parameter(Mandatory)][string]$Kit,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SHA256
+)
+$ErrorActionPreference = 'Stop'
+function Assert-DisconnectedGuest {
+    $vm = Get-VM -Id $VMId
+    if ($vm.State -ne 'Running' -or @(Get-VMNetworkAdapter -VM $vm).Count -ne 0) {
+        throw 'Running VM without network adapters required'
+    }
+}
+Assert-DisconnectedGuest
+if ((Get-FileHash -LiteralPath $Kit).Hash -ne $SHA256) { throw 'Kit mismatch' }
+$session = New-PSSession -VMId $VMId -Credential $Credential
+try {
+    $dir = Invoke-Command -Session $session -ScriptBlock {
+        $ErrorActionPreference = 'Stop'
+        $folder = 'C:\VE31-' + [Guid]::NewGuid().ToString('N')
+        (New-Item -ItemType Directory -Path $folder).FullName
+    }
+    if ($dir -notmatch '^C:\\VE31-[a-f0-9]{32}$') { throw 'Unexpected guest directory' }
+    Copy-Item -ToSession $session -LiteralPath $Kit -Destination "$dir\lab.zip"
+    Assert-DisconnectedGuest
+    Invoke-Command -Session $session -ArgumentList $dir,$SHA256 -ScriptBlock {
+        param($dir, $digest)
+        $ErrorActionPreference = 'Stop'
+        $os = Get-CimInstance Win32_OperatingSystem
+        $machine = Get-CimInstance Win32_ComputerSystem
+        if ($machine.Model -ne 'Virtual Machine' -or $machine.Manufacturer -ne 'Microsoft Corporation' -or
+            $os.ProductType -ne 1 -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or
+            (Get-Volume -DriveLetter C).FileSystem -ne 'NTFS') { throw 'Unexpected guest platform' }
+        if (@(Get-NetAdapter -IncludeHidden | Where-Object Status -eq 'Up').Count -or
+            @(Get-NetRoute -PolicyStore ActiveStore | Where-Object InterfaceIndex -ne 1).Count -or
+            @(Get-NetIPAddress -InterfaceIndex 1 | Where-Object IPAddress -eq '127.0.0.1').Count -ne 1) {
+            throw 'Loopback only required'
+        }
+        "Guest $($os.Caption) $($os.BuildNumber) AMD64 NTFS, loopback only"
+        Set-Location -LiteralPath $dir
+        if ((Get-FileHash -LiteralPath .\lab.zip).Hash -ne $digest) { throw 'Corrupt guest kit' }
+        Expand-Archive -LiteralPath .\lab.zip -DestinationPath $dir
+        "Owner SHA256 $((Get-FileHash -LiteralPath .\runtime\bt_trial.exe).Hash)"
+        $env:TEMP = $env:TMP = $dir
+        function Invoke-TrialPython([string]$name, [string]$arguments) {
+            $process = Start-Process -FilePath "$dir\runtime\python.exe" -WindowStyle Hidden -Wait -PassThru `
+                -ArgumentList "-I -S -B $arguments" -WorkingDirectory $dir `
+                -RedirectStandardOutput "$dir\$name.out" -RedirectStandardError "$dir\$name.err"
+            if ($process.ExitCode -ne 0) { throw "Failed $name" }
+        }
+        Invoke-TrialPython 'observer' 'lab/test_bt.py'
+        Invoke-TrialPython 'strict' 'lab/test_bt_strict.py'
+        $env:VE_BT_GUEST = 'isolated'
+        Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe'
+        $report = Get-Content -LiteralPath .\admission.out
+        if (@($report -match ' observed \d+ destinations$').Count -ne 4 -or
+            @($report -match 'complete \d+ blocks').Count -ne 40 -or
+            @($report -match '^repeat \d complete \d+ blocks').Count -ne 10 -or
+            @($report -match '^restart \d+ blocks').Count -ne 20 -or
+            @($report -match ' refused$').Count -ne 17) { throw 'Incomplete trial' }
+    }
+    Assert-DisconnectedGuest
+    'BT-11 lab 4 controls, 40 initial transfers, 20 restarts, 17 refusals'
+} finally {
+    Remove-PSSession -Session $session
+}
