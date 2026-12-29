@@ -585,11 +585,14 @@ fn claim(_: &Path, _: &Manifest) -> Result<fs::File> {
 #[test]
 fn exclusive_grant_until_drop() {
     let dir = tempfile::tempdir().unwrap();
-    let lock = lease(dir.path()).unwrap();
-    assert!(matches!(lease(dir.path()), Err(Error::Blocked)));
+    // TEMP can use a short alias or different casing. The supervisor must
+    // grant the actual new directory, without relaxing the lease checks.
+    let root = dir.path().canonicalize().unwrap();
+    let lock = lease(&root).unwrap();
+    assert!(matches!(lease(&root), Err(Error::Blocked)));
     drop(lock);
-    assert!(!dir.path().join(LEASE).exists());
-    drop(lease(dir.path()).unwrap());
+    assert!(!root.join(LEASE).exists());
+    drop(lease(&root).unwrap());
 }
 
 struct Active {

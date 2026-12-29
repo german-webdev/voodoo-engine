@@ -201,9 +201,12 @@ fn reject_untrusted_existing_entries() {
     let mut b = backend();
     let m = b.inspect(RAW, &limits()).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("payload");
+    // Resolve only the test parent before creating any untrusted entry.
+    // Otherwise an alias in TEMP can mask every rejection below.
+    let parent = tmp.path().canonicalize().unwrap();
+    let root = parent.join("payload");
     std::fs::create_dir(&root).unwrap();
-    let foreign = tmp.path().join("foreign");
+    let foreign = parent.join("foreign");
     std::fs::write(&foreign, b"z").unwrap();
 
     let mut rejected = |root: &Path| {
@@ -245,9 +248,9 @@ fn reject_untrusted_existing_entries() {
     }
     #[cfg(windows)]
     {
-        let junction = tmp.path().join("junction");
+        let junction = parent.join("junction");
         let nested = root.join("nested");
-        let outside = tmp.path().join("outside");
+        let outside = parent.join("outside");
         std::fs::create_dir(&nested).unwrap();
         std::fs::create_dir(&outside).unwrap();
         for (link, target) in [(&junction, &root), (&path, &outside)] {
