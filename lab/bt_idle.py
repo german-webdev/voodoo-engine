@@ -69,9 +69,10 @@ def idle_peer(listener, done, topic, data, wd, empty, http):
     closed = None
     if not empty:
         for delay in (0, 2, 4):
-            with hello(listener, topic, False) as sock:
-                if closed is not None:
-                    require(delay <= monotonic()-closed < delay+2, "short handshake backoff")
+            earliest = None if closed is None else closed+delay
+            with hello(listener, topic, False, earliest=earliest) as sock:
+                if earliest is not None:
+                    require(monotonic() < earliest+2, "late retry handshake")
                 send(sock, b"\5\xe0")
                 for msg in frames(sock, []):
                     require(msg[:1] not in (b"\1", b"\6", b"\7"), "early transfer")
@@ -81,9 +82,10 @@ def idle_peer(listener, done, topic, data, wd, empty, http):
                     raise ValueError("missing interest")
                 sleep(.15)
                 closed = monotonic()
-    with hello(listener, topic, False) as sock:
-        if closed is not None:
-            require(8 <= monotonic()-closed < 10, "handshake reset")
+    earliest = None if closed is None else closed+8
+    with hello(listener, topic, False, earliest=earliest) as sock:
+        if earliest is not None:
+            require(monotonic() < earliest+2, "late final handshake")
         send(sock, b"\5"+(b"\0" if empty else b"\xe0"))
         if empty:
             send(sock, b"\1")
