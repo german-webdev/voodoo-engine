@@ -101,6 +101,8 @@ Run the [independent privacy trials](../lab/bt_privacy.py) after the policy and 
 
 For each format start a private tracker transfer and a public DHT transfer on one Rust owner with separate workers and grants. Use the same filename and length with different bytes. Supply a stale compact peer in the private resume hint and unused tracker endpoints. Require a live, choked private peer throughout public discovery and verification. Check the exact topic at every tracker, DHT node and peer. Send an unsolicited PEX referral to the private connection. Require disconnect and reconnection to the approved peer, no contact with the trap and both final trees independently verified. An earlier diagnostic expected the same connection to remain open after unsolicited PEX and received no payload.
 
+Check the overlap per worker. The Rust owner launches the private worker first, then the public worker from the same thread. Neither worker may create a process. On Linux, trace process and thread creation and attach every thread to its originating process before auditing its sockets. A missing child, duplicate identifier or unrecognized launch fails the run. Only the private worker may contact its tracker and peer. Only the public worker may reach the three DHT nodes and public peer. Check the owner against the empty set. Require both the expected connections and the matching peer-side source ports for writes that lack a remote address. Reject a cross-worker attempt even if it leaves the combined endpoint set unchanged.
+
 These checks cover the lab host and its approved numeric endpoints. They do not establish arbitrary DNS policy, a persistent global tracker configuration or the production consent interface.
 
 ## Evidence boundary

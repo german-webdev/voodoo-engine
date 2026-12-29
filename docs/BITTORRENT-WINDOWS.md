@@ -55,7 +55,7 @@ Then require all 12 [transfer policy trials](BITTORRENT-RUST.md#transfer-policy)
 
 Require all 16 [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding) after the policy matrix. Require two worker starts and exits for the five restart cases and one for the other cases. Keep the synthetic published result separate from the native staging grant. Require complete frames, the same approved destinations and zero modification or repair of a replaced result.
 
-Finally run the [privacy trials](BITTORRENT-RUST.md#magnet-consent-and-parallel-transfers). Require an empty ETW destination set and no child process for 120 seconds. Require two child lifetimes and exact destinations for each concurrent transfer. Check the tracker and DHT topics independently.
+Finally run the [privacy trials](BITTORRENT-RUST.md#magnet-consent-and-parallel-transfers). Require an empty ETW destination set and no child process for 120 seconds. Require two child lifetimes and exact destinations for each concurrent transfer. Check the tracker and DHT topics independently. Attribute both Winsock attempts and kernel traffic to the corresponding ETW process start. Require two direct children in private then public launch order. Check the empty owner set and each worker's exact destinations separately. Keep process identifiers inside the trace reader.
 
 ## Observations
 

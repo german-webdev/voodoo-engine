@@ -215,6 +215,31 @@ class Corpus(unittest.TestCase):
             Discovery({"fallback": 0}, topic, ((b"http://[::1]:19082/announce",),), 1)
         self.assertEqual(Discovery("dht", topic, ((url,),), 1).targets, [])
 
+    def test_linux_worker_attribution(self):
+        from bt_network import audit, worker_groups
+        start = 'execve("/test", [], []) = 0'
+        end = "+++ exited with 0 +++"
+        def connect(port):
+            return (f'connect(5<TCPv6:[10]>, {{sa_family=AF_INET6, sin6_port=htons({port}), '
+                    'inet_pton(AF_INET6, "::1", &sin6_addr)}, 28) = 0')
+        tasks = {8: [start, "vfork() = 25", "clone(flags=SIGCHLD) = 4", end],
+                 4: [start, connect(19203), end],
+                 25: [start, "clone3({flags=CLONE_THREAD|CLONE_VM}, 88) = 12", end],
+                 12: [connect(19204), end]}
+        owner, private, public = worker_groups(tasks, 2)
+        audit(owner, set(), set(), 1)
+        approved = {("TCP", "connect", "::1", 19204)}
+        audit(private, approved, set(), 1)
+        audit(public, {("TCP", "connect", "::1", 19203)}, set(), 1)
+        crossed = tasks | {12: [connect(19204), connect(19203), end]}
+        with self.assertRaisesRegex(ValueError, "destination mismatch"):
+            audit(worker_groups(crossed, 2)[1], approved, set(), 1)
+        for bad in (tasks | {5: [end]}, tasks | {8: [start, "fork() = 25", end]},
+                    tasks | {25: [start, "vfork() = 12", end]},
+                    tasks | {4: [start, "clone(flags=CLONE_THREAD) = 12", end]}):
+            with self.assertRaises(ValueError):
+                worker_groups(bad, 2)
+
     def test_discovery_observer(self):
         from bt_network import audit
         end = "+++ exited with 0 +++"
@@ -339,6 +364,25 @@ class Corpus(unittest.TestCase):
         self.assertEqual(failure(b"detail: Missing socket creation ..."), "Missing socket creation")
         self.assertEqual(failure(b"Unexpected pair owner"), "Unexpected pair owner")
         self.assertEqual(failure(b"sensitive detail"), "ETW reader failed")
+
+    def test_windows_worker_attribution(self):
+        host = "127.0.0.1"
+        def connect(port, role):
+            raw = b"\x02\0"+port.to_bytes(2, "big")+socket.inet_aton(host)+bytes(8)
+            return 1018, 6, raw.hex(), role
+        def packet(port, role):
+            return 12, int.from_bytes(socket.inet_aton(host), "little"), socket.htons(port), role
+        roles = [{("TCP", "connect", host, port)} for port in (19204, 19203)]
+        allowed = set.union(*roles)
+        attempts = [connect(19204, 1), connect(19203, 2)]
+        traffic = [packet(19204, 1), packet(19203, 2)]
+        report = dict(refused=0, children=2, exits=3, attempts=attempts, traffic=traffic)
+        observe_windows(report, allowed, False, 2, roles)
+        for role in (0, 1, 3, -1):
+            for extra in (dict(attempts=attempts+[connect(19203, role)]),
+                          dict(traffic=traffic+[packet(19203, role)])):
+                with self.assertRaises(ValueError):
+                    observe_windows(report | extra, allowed, False, 2, roles)
 
     def test_windows_observer(self):
         def target(ip, port):

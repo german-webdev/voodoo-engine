@@ -6,6 +6,8 @@ $owners = [Collections.Generic.HashSet[uint32]]::new()
 $exits = [Collections.Generic.HashSet[uint32]]::new()
 $attempts = [Collections.Generic.HashSet[string]]::new()
 $sockets = @{}
+$scoped = $env:VE_SCOPE -eq 'workers'
+$roles = @{}
 $utp = $env:VE_UTP -eq 'probe'
 $bound = @{}
 $listener = $null
@@ -36,7 +38,9 @@ Get-WinEvent -Path $env:VE_ETL -Oldest -FilterXPath $filter -ErrorAction Stop | 
             $parentIndex = if ($_.Version -ge 3) {3} else {2}
             $parent = [uint32]$p[$parentIndex].Value
             if ($child -eq $root -or $owners.Contains($parent)) {
+                if ($scoped -and $child -ne $root -and $parent -ne $root) { throw 'Unexpected worker parent' }
                 if (-not $owners.Add($child)) { throw 'PID reuse' }
+                $roles[$child] = $owners.Count - 1
             }
         } elseif ($owners.Contains($child)) {
             $exitIndex = if ($_.Version -ge 2) {4} else {3}
@@ -73,7 +77,8 @@ Get-WinEvent -Path $env:VE_ETL -Oldest -FilterXPath $filter -ErrorAction Stop | 
                 if ($ip -isnot [byte[]] -or $ip.Length -ne 16) { throw 'Missing IPv6 destination' }
                 $ip = [Net.IPAddress]::new($ip).ToString()
             }
-            [void]$traffic.Add("$id,$ip,$($p[4].Value)")
+            $role = $roles[[uint32]$p[0].Value]
+            [void]$traffic.Add("$id,$ip,$($p[4].Value),$role")
         }
     } elseif ($utp -and $provider -eq $afd -and $id -eq 1007 -and
         $_.ProcessId -eq [uint32]$env:VE_SUPERVISOR) {
@@ -134,7 +139,8 @@ Get-WinEvent -Path $env:VE_ETL -Oldest -FilterXPath $filter -ErrorAction Stop | 
                     return
                 }
                 $target = "$id,$($sockets[$socket]),$address"
-                [void]$attempts.Add($target)
+                $role = $roles[[uint32]$_.ProcessId]
+                [void]$attempts.Add("$target,$role")
                 $destinations[$socket] = $target
                 if ($id -in 1007,1013 -and $p[0].Value -eq 1 -and $p[7].Value -eq 3221226044) {
                     [void]$blocked.Add($target)
@@ -152,12 +158,16 @@ $result = @{
     exits = $exits.Count
     attempts = @(foreach ($entry in $attempts) {
         $parts = $entry.Split(',')
-        ,@([int]$parts[0], [int]$parts[1], $parts[2])
+        $item = @([int]$parts[0], [int]$parts[1], $parts[2])
+        if ($scoped) { $item += [int]$parts[3] }
+        ,$item
     })
     traffic = @(foreach ($entry in $traffic) {
         $parts = $entry.Split(',')
         $ip = if ($parts[1].Contains(':')) { $parts[1] } else { [uint32]$parts[1] }
-        ,@([int]$parts[0], $ip, [uint16]$parts[2])
+        $item = @([int]$parts[0], $ip, [uint16]$parts[2])
+        if ($scoped) { $item += [int]$parts[3] }
+        ,$item
     })
 }
 $result | ConvertTo-Json -Depth 4 -Compress

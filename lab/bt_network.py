@@ -95,18 +95,68 @@ def audit(logs, allowed, ports, processes=0):
     require(seen == allowed, "destination mismatch")
 
 
-def observe(cmd, wd, allowed, ports, timeout=60, *, workers=1):
+def worker_groups(traces, workers):
+    """Follow successful process and thread creation, independent of PID ordering."""
+    parent, children, streams = {}, [], {}
+    for tid, lines in traces.items():
+        streams[tid] = []
+        for line in lines:
+            if not line.startswith(("clone(", "clone3(", "vfork(", "fork(")):
+                streams[tid].append(line)
+                continue
+            if re.search(r" = -1 [A-Z]+ ", line):
+                continue
+            result = re.search(r" = ([1-9]\d*)$", line)
+            require(result, "unclassified creation")
+            child = int(result[1])
+            require(child in traces and child not in parent, "missing or reused thread")
+            parent[child] = tid
+            if not re.search(r"\bCLONE_THREAD\b", line):
+                children.append(child)
+    roots = set(traces)-set(parent)
+    require(len(roots) == 1 and len(children) == workers, "missing owner or worker")
+    root, = roots
+    # The Rust owner prepares the private worker first, then the public worker
+    # on the same thread. Neither worker may launch additional processes.
+    require(all(parent[c] == root for c in children), "unexpected worker parent")
+    roles = {root: 0, **{c: i+1 for i, c in enumerate(children)}}
+    groups = [[] for _ in roles]
+    for tid, lines in streams.items():
+        leader = tid
+        visited = set()
+        while leader not in roles:
+            require(leader not in visited, "thread cycle")
+            visited.add(leader)
+            leader = parent[leader]
+        if tid == leader:
+            require(lines and lines[0].startswith("execve("), "missing process start")
+        groups[roles[leader]].append(lines)
+    return groups
+
+
+def observe(cmd, wd, allowed, ports, timeout=60, *, workers=1, by_worker=None):
+    if by_worker is not None:
+        require(len(by_worker) == workers and set().union(*(s for s, _ in by_worker)) == allowed,
+                "worker policy")
     guard()
     if sys.platform == "win32":
-        with bt_windows.trace(allowed, workers=workers) as client:
+        roles = None if by_worker is None else [s for s, _ in by_worker]
+        with bt_windows.trace(allowed, workers=workers, roles=roles) as client:
             return bt_windows.run(cmd, wd, client, timeout)
     with tempfile.TemporaryDirectory() as logs:
         env = dict(PATH="/usr/bin:/bin", HOME=str(wd), TMPDIR=str(wd),
                    VE_PARENT_NET=os.environ["VE_PARENT_NET"])
+        creation = ",clone,clone3,fork,vfork" if by_worker is not None else ""
         result = subprocess.run(["timeout", "-k", "2", str(timeout), "strace", "-ff", "-yy",
                                  "-s", "0", "-o", str(Path(logs)/"trace"),
-                                 "-e", "trace="+TRACE+",execve,execveat", *cmd], cwd=wd, env=env, text=True,
+                                 "-e", "trace="+TRACE+",execve,execveat"+creation, *cmd], cwd=wd, env=env, text=True,
                                 stdout=subprocess.PIPE, check=True, timeout=timeout+10)
-        audit([p.read_text().splitlines() for p in Path(logs).glob("trace.*")], allowed, ports, workers+1)
+        traces = {int(p.suffix[1:]): p.read_text().splitlines() for p in Path(logs).glob("trace.*")}
+        if by_worker is None:
+            audit(traces.values(), allowed, ports, workers+1)
+        else:
+            groups = worker_groups(traces, workers)
+            for logs, (targets, observed) in zip(groups, [(set(), set()), *by_worker], strict=True):
+                audit(logs, targets, observed, 1)
     guard()
     return result.stdout.split()

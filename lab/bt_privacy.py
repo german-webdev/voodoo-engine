@@ -81,20 +81,23 @@ def concurrent(cmd, inputs, seed, kind):
         for sub in ("payload", "parallel"):
             (wd/sub).mkdir()
         (wd/"expanded").touch()
-        done, ports, events, timeline, calls, jobs = Future(), set(), [], [], [], []
-        allowed = {("TCP", "connect", HOST, p) for p in (19203, 19204, 19083)}
+        done, events, timeline, calls, jobs = Future(), [], [], [], []
+        restricted = {("TCP", "connect", HOST, p) for p in (19204, 19083)}
+        opened = {("TCP", "connect", HOST, 19203)}
+        private_ports, public_ports = set(), set()
         def listen(port):
-            return Listener(bind(stack, HOST, port), ports, HOST)
+            return Listener(bind(stack, HOST, port), public_ports if port == 19203 else private_ports, HOST)
         try:
             jobs.append(pool.submit(tracker, listen(19083), done, identity(private), 19083, 19204, calls))
             jobs.append(pool.submit(hold, listen(19204), identity(private), data, wd))
             for port in range(19100, 19103):
-                allowed.add(("UDP", "sendto", HOST, port))
+                opened.add(("UDP", "sendto", HOST, port))
                 jobs.append(pool.submit(node, bind(stack, HOST, port, True), done, identity(public),
                                         port, timeline, b"verified"))
             jobs.append(pool.submit(seed, listen(19203), done, public, {name.encode(): other},
                                     events, wd, None, set()))
-            answer = observe([*cmd, "--parallel"], wd, allowed, ports, 45, workers=2)
+            answer = observe([*cmd, "--parallel"], wd, restricted | opened, set(), 45, workers=2,
+                             by_worker=[(restricted, private_ports), (opened, public_ports)])
         finally:
             done.set_result(True)
             for job in jobs:
