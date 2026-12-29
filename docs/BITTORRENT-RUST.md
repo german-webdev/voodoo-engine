@@ -18,7 +18,7 @@ Use Rust 1.94.1 and the locked workspace. Prepare the dependency cache first. Th
 
 ```sh
 cargo test --frozen -p ve-lab --test rasterbar
-cargo build --frozen -p ve-lab --example bt_trial
+cargo build --frozen -p ve-lab --example bt_trial --example bt_inspect
 ```
 
 On an Ubuntu 24.04 x86-64 ext4 test VM with Python 3.12, curl, iproute2, util-linux and strace, run `bash tools/bt-ubuntu.sh`. The [launcher](../tools/bt-ubuntu.sh) stages a checksum-pinned wheel before isolation. If strace is absent it extracts the distribution package to the temporary directory. Only creating a private network namespace and raising its loopback need privilege. It drops privileges, clears the environment, checks the [isolation controls](BITTORRENT-LAB.md#network-admission) and runs the full matrix. It refuses WSL for this target. The Ubuntu 24.04 CI job runs this sequence, including live synthetic traffic. A successful build or an offline test alone provides no transfer evidence.
@@ -30,6 +30,14 @@ bash tools/bt-strict.sh target/bt15/wheel target/debug/examples/bt_trial
 ```
 
 Never invoke the trial binary or worker on the host network. Omitting the binary runs the [original Python trial](BITTORRENT-STRICT.md). The [Rust driver](../lab/examples/bt_trial.rs) exercises the actual trait methods. The independent seed, observer and byte oracle require the same inventory and controls in both modes.
+
+## Source inspection
+
+The native launchers run [BT-01](../lab/bt_sources.py) after BT-11. The supervisor reads synthetic ve-set metainfo from disk and retrieves identical bodies from a loopback HTTPS origin. It checks the peer against a fresh certificate for the loopback IP without changing system trust. Only the supervisor handles HTTPS. This tests source parity at the adapter boundary and does not qualify a production HTTP client.
+
+Each batch sends 40 framed inputs to the [Rust inspector](../lab/examples/bt_inspect.rs). Require exact format, paths, file IDs, lengths, tracker tiers, privacy flag and source digest for v1, v2 and hybrid. Require three distinct manifest IDs and the same IDs in both batches. Regenerate the negative corpus from the small mutations in the source suite. It covers duplicate keys, noncanonical integers, length overflow, trailing data, zero piece length, path traversal, inconsistent hash counts and file layouts where applicable, plus each of the five caller limits exceeded by one.
+
+All 37 invalid inputs must leave no pending admission. Three exceed the byte limit before worker startup. Count 37 workers per batch including the three valid cases. Require clean exits, no observed network destinations under ETW or strace and an empty working directory afterward. The inspector supplies no grant or native binding and never prepares a transfer. The directory check alone cannot exclude transient file opens. These batches give no evidence of tracker or payload behavior after prepare.
 
 ## Evidence boundary
 
@@ -43,4 +51,4 @@ The first [mainline Ubuntu job](https://github.com/german-webdev/voodoo-engine/a
 
 The Rust sequence now also requires ten more v2 transfers alternating local metainfo and magnets, each followed by a fresh restart after truncation. This brings the required counts to 40 initial transfers, 20 restarts and 17 refusals. An earlier failure cannot be discarded by retrying.
 
-Windows 11 x64 NTFS passed the offline Rust protocol tests. The Linux namespace and strace observer cannot serve as Windows evidence. Use the [Windows trial](BITTORRENT-WINDOWS.md) for native observation on disconnected targets. Neither Windows Server nor an ARM runner substitutes for x64 desktop Windows. Require the exact controls and transfer matrix on each target. Keep the remaining BT-01 through BT-10 and PERF-07 gates open. A pinned wheel and process teardown cannot establish complete native build provenance, distribution clearance, in-process FFI drain, mobile portability or resource qualification.
+Windows 11 x64 NTFS passed the offline Rust protocol tests. The Linux namespace and strace observer cannot serve as Windows evidence. Use the [Windows trial](BITTORRENT-WINDOWS.md) for native observation on disconnected targets. Neither Windows Server nor an ARM runner substitutes for x64 desktop Windows. Require the exact controls and transfer matrix on each target. Report source inspection separately. Keep the remaining BT-02 through BT-10 and PERF-07 gates open. A pinned wheel and process teardown cannot establish complete native build provenance, distribution clearance, in-process FFI drain, mobile portability or resource qualification.
