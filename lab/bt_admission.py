@@ -277,8 +277,9 @@ if __name__ == "__main__":
     require(len(sys.argv) in (3, 4) or (not windows and len(sys.argv) == 2),
             "expected wheel, Rust owner and optional source inspector")
     module, = (wheel / "libtorrent").glob("*.pyd" if windows else "*.so")
+    from bt_worker import linux312_pin
     pins = {(3, 10): WHEEL_MODULE,
-            (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
+            (3, 12): linux312_pin(module.name)}
     if windows:
         from bt_worker import windows_pin
         pins = {(3, 13): windows_pin(module.name)}

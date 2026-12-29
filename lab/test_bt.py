@@ -60,6 +60,15 @@ class Corpus(unittest.TestCase):
             self.assertEqual(stopped.elapsed(), 5)
             source.start.assert_not_called()
 
+    def test_linux_module_identity(self):
+        from bt_worker import linux312_pin
+        self.assertIsNone(linux312_pin("other.so"))
+        self.assertIsNone(linux312_pin("../libtorrent.so"))
+        self.assertEqual(linux312_pin("__init__.cpython-312-x86_64-linux-gnu.so"),
+                         "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5")
+        self.assertEqual(linux312_pin("libtorrent.so"),
+                         "ead69db4cdadd4d963e6c70875c7111655e91233ba59b0d2bccb697dd4b6d66e")
+
     def test_windows_module_identity(self):
         from bt_worker import windows_pin
         self.assertIsNone(windows_pin("other.pyd"))
