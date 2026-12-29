@@ -31,6 +31,7 @@ fn trial() -> Result<(), Error> {
     let mut rate = None;
     let seed_mode = mode.clone();
     let mut seeding = Seed::Off;
+    let mut pause_upload = mode.as_deref().and_then(|p| p.to_str()) == Some("--upload-pause");
     let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
         Some(
             which @ ("--seed-ratio"
@@ -66,7 +67,7 @@ fn trial() -> Result<(), Error> {
         }
         Some("--pex") => Discovery::TrackerWithPex(0),
         Some("--private-pair") => Discovery::PrivatePair(0, 1),
-        Some("--upload") => {
+        Some("--upload" | "--upload-pause") => {
             rate = std::num::NonZeroU64::new(65536);
             Discovery::Tracker(0)
         }
@@ -252,6 +253,22 @@ fn trial() -> Result<(), Error> {
                 || Instant::now() >= deadline
             {
                 return Err(Error::Unconfirmed);
+            }
+            if pause_upload && std::path::Path::new("pause-upload").exists() {
+                assert_eq!(progress.verified_selected, 1 << 18);
+                session.pause()?;
+                session.pause()?;
+                let before = session.sample()?;
+                assert!(matches!(before.state, State::Paused));
+                assert_eq!(before.uploaded, 1 << 18);
+                assert_eq!(before.peers, 0);
+                std::thread::sleep(Duration::from_millis(1200));
+                assert_eq!(session.sample()?.uploaded, before.uploaded);
+                assert!(matches!(session.run(0), Err(Error::Blocked)));
+                session.run(1)?;
+                println!("resumed {}", before.uploaded);
+                pause_upload = false;
+                continue;
             }
             if matches!(progress.state, State::Verified) && progress.verified_selected == wanted {
                 break;

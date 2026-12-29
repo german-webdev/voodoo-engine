@@ -1,6 +1,6 @@
 """Independent synthetic peers for upload cutoff, PEX and private tracker rotation."""
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha1, sha256
 from pathlib import Path
 from struct import pack, unpack
@@ -52,14 +52,17 @@ def tracker(listener, done, topic, port, peer, events, empty=False):
             sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body)
 
 
-def hello(listener, topic, extensions):
+@contextmanager
+def hello(listener, topic, extensions, *, earliest=None):
     listener.sock.settimeout(10)
     sock, _ = listener.accept()
-    sock.settimeout(15)
-    handshake = take(sock, 68)
-    require(handshake[:20] == HEADER and handshake[28:48] == topic, "topic")
-    sock.sendall(HEADER+(EXT if extensions else bytes(8))+topic+SEED)
-    return sock
+    with sock:
+        require(earliest is None or monotonic() >= earliest, "resume before pause")
+        sock.settimeout(15)
+        handshake = take(sock, 68)
+        require(handshake[:20] == HEADER and handshake[28:48] == topic, "topic")
+        sock.sendall(HEADER+(EXT if extensions else bytes(8))+topic+SEED)
+        yield sock
 
 
 def referral(listener, topic, private, events, trap):
@@ -87,7 +90,7 @@ def referral(listener, topic, private, events, trap):
         events.append("closed")
 
 
-def transfer(sock, data, final, verified):
+def transfer(sock, data, final, verified, *, pause=False, resumed=False):
     from bt_admission import frames
     send(sock, b"\5"+(b"\x20" if final else b"\xa0"))
     send(sock, b"\1")
@@ -120,7 +123,7 @@ def transfer(sock, data, final, verified):
         elif message == b"\1":
             require(not final, "late unchoke")
             unchoked = True
-        elif message == b"\4"+bytes(4):
+        elif message == b"\4"+bytes(4) or (resumed and message == b"\5\x80"):
             offered = True
         elif message[:1] == b"\7":
             index, start = unpack("!II", message[1:9])
@@ -129,19 +132,30 @@ def transfer(sock, data, final, verified):
             received.add(start)
             if len(received) == P//B:
                 require(monotonic()-began >= 3.4, "rate exceeded")
-                send(sock, b"\4"+pack("!I", 1))
+                if pause:
+                    (verified.parent/"pause-upload").touch(exist_ok=False)
+                else:
+                    send(sock, b"\4"+pack("!I", 1))
         if offered and unchoked and began is None:
             began = monotonic()
             for offset in range(0, P, B):
                 send(sock, b"\6"+pack("!III", 0, offset, B))
-    require(len(supplied) == (1 if final else 2)*P//B and
+    if resumed:
+        require(supplied == set(range(P, 2*P, B)), "resume discarded verified piece")
+    require(len(supplied) == (1 if final or pause or resumed else 2)*P//B and
             len(received) == (0 if final else P//B), f"peer transfer {final} {len(supplied)} {len(received)}")
 
 
-def upload(listener, topic, data, verified):
-    for final in (False, True):
+def upload(listener, topic, data, verified, pause=False):
+    earliest = None
+    if pause:
         with hello(listener, topic, False) as sock:
-            transfer(sock, data, final, verified)
+            transfer(sock, data, False, verified, pause=True)
+        earliest = monotonic()+1
+    with hello(listener, topic, False, earliest=earliest) as sock:
+        transfer(sock, data, False, verified, resumed=pause)
+    with hello(listener, topic, False) as sock:
+        transfer(sock, data, True, verified)
 
 
 class SecondPeer(Listener):
@@ -159,7 +173,8 @@ def trial(cmd, inputs, seed, name, data, kind, scenario):
     guard()
     trap = scenario == "private-trap"
     private = scenario == "private-pair" or trap
-    sharing = scenario == "upload"
+    pause = scenario == "upload-pause"
+    sharing = scenario == "upload" or pause
     path = name+"-"+kind+("-private" if private else "-open")+".torrent"
     top = decode((inputs/path).read_bytes())
     info = bencode(top[b"info"])
@@ -187,7 +202,7 @@ def trial(cmd, inputs, seed, name, data, kind, scenario):
             jobs.append(pool.submit(tracker, listen(19082), done, topic, 19082,
                                     19204 if private else 19203, events))
             if sharing:
-                jobs.append(pool.submit(upload, listen(19203), topic, data, wd/"verified"))
+                jobs.append(pool.submit(upload, listen(19203), topic, data, wd/"verified", pause))
             else:
                 jobs.append(pool.submit(referral, listen(19203), topic, private, events, trap))
                 jobs.append(pool.submit(seed, listen(19204), done, top, {name.encode(): data},
@@ -198,11 +213,15 @@ def trial(cmd, inputs, seed, name, data, kind, scenario):
             for job in jobs:
                 job.result()
         expected = ["admitted", sha256(raw).hexdigest()]
+        if pause:
+            expected += ["resumed", str(P)]
         if sharing:
-            expected += ["uploaded", str(P)]
+            expected += ["uploaded", str(2*P if pause else P)]
         require(answer == [*expected, "staged"] and (wd/"payload"/name).read_bytes() == data,
                 "policy result")
         sequence = [(19082, b"started", 0), (19082, b"stopped", P if sharing else 0)]
+        if pause:
+            sequence += [(19082, b"started", P), (19082, b"stopped", 2*P)]
         if not sharing:
             require(events.count("P2 accepted") == events.count("P2 referral") == 1 and
                     events.index("P2 accepted") > events.index("P2 referral"), "unapproved P2")
@@ -228,6 +247,6 @@ def suite(cmd, inputs, seed, *cases):
     data = b"".join(blocks(3*P))
     kinds = ("v1", "v2", "hybrid")
     generate(inputs, name, {name: data}, kinds)
-    for scenario in cases or ("upload", "pex", "private-pair", "private-trap"):
+    for scenario in cases or ("upload", "upload-pause", "pex", "private-pair", "private-trap"):
         for kind in kinds:
             trial(cmd, inputs, seed, name, data, kind, scenario)
