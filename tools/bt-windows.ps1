@@ -55,6 +55,9 @@ try {
         $env:VE_BT_GUEST = 'isolated'
         Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
         $report = Get-Content -LiteralPath .\admission.out
+        if (@($report -match '^verified delayed selection$').Count -ne 7) {
+            throw 'Incomplete magnet trial'
+        }
         if (@($report -match '^verified 40 cases 37 offline workers$').Count -ne 2) {
             throw 'Incomplete source trial'
         }
@@ -65,6 +68,7 @@ try {
             @($report -match ' refused$').Count -ne 17) { throw 'Incomplete trial' }
     }
     Assert-DisconnectedGuest
+    'BT-02 lab passed 7 delayed selections after restart'
     'BT-01 lab passed 40 local and 40 HTTPS inputs'
     'BT-11 lab 4 controls, 40 initial transfers, 20 restarts, 17 refusals'
 } finally {

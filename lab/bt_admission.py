@@ -84,6 +84,7 @@ def seed(listener, done, top, files, events, wd, fault, requested):
                 if msg.startswith(b"\x14\0"):
                     channel = decode(msg[2:])[b"m"][b"ut_metadata"]
                 elif msg.startswith(b"\x14\3"):
+                    require(fault != "resolved", "metadata repeated after admission")
                     query = decode(msg[2:])
                     i = query[b"piece"]
                     require(query[b"msg_type"] == 0 and 0 <= i*16384 < len(info), "metadata")
@@ -288,3 +289,5 @@ if __name__ == "__main__":
     if len(sys.argv) == 4:
         from bt_sources import suite as sources
         sources(Path(sys.argv[3]).resolve())
+        from bt_magnets import suite as magnets
+        magnets(cmd, seed, check_subset)

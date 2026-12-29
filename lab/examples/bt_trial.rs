@@ -62,6 +62,17 @@ fn trial() -> Result<(), Error> {
     };
     let digest = backend.admitted_digest().ok_or(Error::Unconfirmed)?;
     println!("admitted {}", hex(&digest));
+    if let Some(mode) = args.next() {
+        assert!(raw.starts_with(b"magnet:"));
+        assert!(manifest.files.len() > 2);
+        println!("manifest {}", hex(&manifest.id));
+        if mode.as_os_str() == "--defer" {
+            std::thread::sleep(Duration::from_secs(15));
+            println!("deferred");
+            return Ok(());
+        }
+        assert_eq!(mode.as_os_str(), "--resume");
+    }
     let root = std::env::current_dir()
         .map_err(|_| Error::Storage)?
         .join("payload");

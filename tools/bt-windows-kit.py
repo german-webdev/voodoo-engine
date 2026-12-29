@@ -18,7 +18,7 @@ def package(executable, interpreter, runtime, wheel, destination):
              "runtime/bt_inspect.exe": Path(executable).with_name("bt_inspect.exe").read_bytes()}
     for name in (
         "bt_adapter.py bt_admission.py bt_client.py bt_generate.py bt_isolated.py "
-        "bt_recheck.py bt_resolve.py bt_screen.py bt_sources.py bt_strict.py bt_verify.py bt_wire.py "
+        "bt_recheck.py bt_resolve.py bt_screen.py bt_magnets.py bt_sources.py bt_strict.py bt_verify.py bt_wire.py "
         "bt_worker.py verify.py bt_windows.py bt_events.ps1 test_bt.py test_bt_strict.py"
     ).split():
         files["lab/" + name] = (Path(__file__).resolve().parents[1] / "lab" / name).read_bytes()

@@ -13,7 +13,8 @@ from bt_admission import check_subset
 from bt_generate import build
 from bt_recheck import recheck
 from bt_strict import LIMITS, Reader, inspect, match_info, topics
-from bt_verify import P, decode, reference
+from bt_resolve import collect
+from bt_verify import B, P, decode, reference
 from verify import bencode
 
 
@@ -50,6 +51,35 @@ class Synchronization(unittest.TestCase):
             with patch("bt_worker.time.monotonic", side_effect=[0, 20, 40]):
                 with self.assertRaisesRegex(ValueError, failure):
                     pause_and_flush(lt, session, handle)
+
+
+class MetadataWindow(unittest.TestCase):
+    def test_out_of_order(self):
+        data = bytes(range(251))*600
+        parts = [data[i:i+B] for i in range(0, len(data), B)]
+
+        def frame(i, body=None):
+            h = bencode({b"msg_type": 1, b"piece": i, b"total_size": len(data)})
+            return h+(parts[i] if body is None else body)
+
+        requests = []
+        replies = iter([7, 7, 3, 0, 6, 5, 1, 4, 2, 0, 9, 8])
+
+        def receive():
+            i = next(replies)
+            self.assertIn(i, requests)
+            self.assertEqual(len(requests), 10 if 2 in seen else 8)
+            seen.add(i)
+            return frame(i)
+
+        seen = set()
+        self.assertEqual(collect(len(data), requests.append, receive), data)
+        self.assertEqual(requests, list(range(10)))
+        for bad in ([frame(8)], [frame(-1)], [frame(0, b"short")],
+                    [frame(1), frame(1, bytes(B))], [frame(0)]*10,
+                    [bencode({b"msg_type": 2, b"piece": 1})]):
+            with self.assertRaises(ValueError):
+                collect(len(data), lambda _: None, iter(bad).__next__)
 
 
 class Strict(unittest.TestCase):

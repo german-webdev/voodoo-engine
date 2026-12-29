@@ -47,6 +47,8 @@ Require the exact control sets, 40 initial transfers, 20 restarts and 17 refusal
 
 After the transfers the supervisor requires both [BT-01 source batches](BITTORRENT-RUST.md#source-inspection). The supervisor alone uses the loopback HTTPS fixture. For each batch require the inspector and 37 workers to exit successfully with no observed network destinations. On timeout discard the run and check for surviving workers before reusing the guest. Terminating a direct child does not establish process tree teardown.
 
+After BT-01 require seven [delayed selections](BITTORRENT-RUST.md#delayed-selection) under the same network restrictions. Observe both process lifetimes separately for each magnet.
+
 ## Observations
 
 The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Windows 11 Enterprise Evaluation 26H2 build 26300.9457. Both used four virtual processors with 6 GiB and 8 GiB respectively and no network adapter. Retain the following failures when evaluating later attempts.
