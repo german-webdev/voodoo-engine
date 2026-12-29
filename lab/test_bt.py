@@ -5,7 +5,7 @@ import tempfile
 import socket
 import unittest
 
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from bt_admission import frames
 from bt_generate import build
@@ -35,6 +35,17 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(ValueError):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
+
+    def test_early_connection_fails_before_handshake(self):
+        from bt_policy import hello
+        listener, conn = Mock(), MagicMock()
+        listener.accept.return_value = conn, None
+        with patch("bt_policy.monotonic", return_value=9.9), patch("bt_policy.take") as read:
+            with self.assertRaisesRegex(ValueError, "resume before pause"):
+                with hello(listener, bytes(20), False, earliest=10):
+                    self.fail("early connection")
+            read.assert_not_called()
+            conn.__exit__.assert_called_once()
 
     def test_paused_clock_and_replaced_result(self):
         from bt_readonly import Seed, Stopped

@@ -1,6 +1,6 @@
 """Independent synthetic peers for upload cutoff, PEX and private tracker rotation."""
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha1, sha256
 from pathlib import Path
 from struct import pack, unpack
@@ -52,14 +52,17 @@ def tracker(listener, done, topic, port, peer, events, empty=False):
             sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body)
 
 
-def hello(listener, topic, extensions):
+@contextmanager
+def hello(listener, topic, extensions, *, earliest=None):
     listener.sock.settimeout(10)
     sock, _ = listener.accept()
-    sock.settimeout(15)
-    handshake = take(sock, 68)
-    require(handshake[:20] == HEADER and handshake[28:48] == topic, "topic")
-    sock.sendall(HEADER+(EXT if extensions else bytes(8))+topic+SEED)
-    return sock
+    with sock:
+        require(earliest is None or monotonic() >= earliest, "resume before pause")
+        sock.settimeout(15)
+        handshake = take(sock, 68)
+        require(handshake[:20] == HEADER and handshake[28:48] == topic, "topic")
+        sock.sendall(HEADER+(EXT if extensions else bytes(8))+topic+SEED)
+        yield sock
 
 
 def referral(listener, topic, private, events, trap):
@@ -144,13 +147,12 @@ def transfer(sock, data, final, verified, *, pause=False, resumed=False):
 
 
 def upload(listener, topic, data, verified, pause=False):
+    earliest = None
     if pause:
         with hello(listener, topic, False) as sock:
             transfer(sock, data, False, verified, pause=True)
-        disconnected = monotonic()
-    with hello(listener, topic, False) as sock:
-        if pause:
-            require(monotonic()-disconnected >= 1, "resume before pause")
+        earliest = monotonic()+1
+    with hello(listener, topic, False, earliest=earliest) as sock:
         transfer(sock, data, False, verified, resumed=pause)
     with hello(listener, topic, False) as sock:
         transfer(sock, data, True, verified)
