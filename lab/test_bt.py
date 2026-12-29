@@ -36,6 +36,26 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_read_only_snapshot(self):
+        from bt_readonly import Seed, Stopped, stamp
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work).resolve()/"published"
+            path.write_bytes(b"abc")
+            seed = Seed.__new__(Seed)
+            seed.path = path
+            seed.signature = stamp(path)
+            seed.source = Mock(total=3)
+            seed.snapshot = b"abc"
+            seed.next_check = 0
+            seed.check_file()
+            path.write_bytes(b"xyz")
+            # Exercise content detection even with indistinguishable metadata.
+            seed.signature = stamp(path)
+            seed.next_check = 0
+            with self.assertRaisesRegex(Stopped, "changed"):
+                seed.check_file()
+            self.assertEqual(path.read_bytes(), b"xyz")
+
     def test_pex_packet(self):
         from bt_exchange import referrals
         from bt_wire import compact, HOST
@@ -271,6 +291,12 @@ class Corpus(unittest.TestCase):
                     list(read(part, b""))
             with self.assertRaises(ValueError):
                 list(read(b"\0\1\0\1"))
+
+    def test_windows_failure_labels(self):
+        from bt_windows import failure
+        self.assertEqual(failure(b"detail: Missing socket creation ..."), "Missing socket creation")
+        self.assertEqual(failure(b"Unexpected pair owner"), "Unexpected pair owner")
+        self.assertEqual(failure(b"sensitive detail"), "ETW reader failed")
 
     def test_windows_observer(self):
         def target(ip, port):

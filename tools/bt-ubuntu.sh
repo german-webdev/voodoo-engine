@@ -51,6 +51,8 @@ test "$(grep -c '^verified 40 cases 37 offline workers$' "$work/results")" = 2
 test "$(grep -c '^verified delayed selection$' "$work/results")" = 7
 test "$(grep -c '^verified discovery ' "$work/results")" = 28
 test "$(grep -c '^Policy lab .* passed$' "$work/results")" = 12
+test "$(grep -c '^Read-only lab .* passed$' "$work/results")" = 9
+echo "Read-only lab passed 9 seed trials"
 echo "Policy lab passed 12 upload, PEX and private tracker trials"
 echo "Discovery lab passed 28 tracker, DHT, privacy and transport trials"
 echo "BT-02 lab passed 7 delayed selections after restart"

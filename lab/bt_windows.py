@@ -57,6 +57,16 @@ def guard():
             and fs.value == "NTFS", "fixed NTFS required")
 
 
+def failure(stderr):
+    # Return only fixed labels, never a command, guest path or ETW payload.
+    reasons = ("PID reuse", "Client exit", "Unexpected pair owner", "Unexpected pair",
+               "Unexpected IP activity", "Missing IPv6 destination", "Unexpected listener",
+               "Multiple listeners", "Unapproved listener", "Unmatched refusal",
+               "Missing socket creation", "Incomplete process trace", "Incomplete pair",
+               "Missing probe")
+    return next((reason for reason in reasons if reason.encode() in stderr), "ETW reader failed")
+
+
 def observe(records, allowed, negative, workers):
     """Require matching process lifetimes, socket attempts and kernel traffic."""
     expected = {(proto, host, port) for proto, _, host, port in allowed}
@@ -148,7 +158,9 @@ def trace(allowed, negative=False, workers=0):
                                          VE_SUPERVISOR=str(os.getpid()),
                                          VE_UTP="probe" if ("UDP", "sendto", "127.0.0.1", 19203)
                                          in allowed else ""),
-                                capture_output=True, check=True, timeout=300)
+                                capture_output=True, timeout=300)
+        if result.returncode:
+            raise ValueError(failure(result.stderr))
         observe(json.loads(result.stdout), allowed, negative, workers)
 
 

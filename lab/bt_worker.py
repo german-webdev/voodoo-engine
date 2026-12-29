@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bt_adapter import cancelled, open_handle, select
 from bt_isolated import guard
 from bt_recheck import recheck
+from bt_readonly import Seed
 from bt_resolve import resolve
 from bt_discovery import Discovery, PrivateConflict, V4
 from bt_strict import LIMITS, check, inspect
@@ -112,6 +113,12 @@ def serve(admitted):
     transport = msg["transport"]
     check(source.private_pair == layout.private or type(route) is int, "private consent")
     rate = msg.get("rate")
+    limits = msg.get("seed")
+    if limits is not None:
+        check(type(limits) is list and len(limits) == 2 and
+              all(type(n) is int and n >= 0 for n in limits) and rate is not None and
+              source.total <= 4 << 20 and len(layout.files[0].path) == 1,
+              "seed limits")
     uploading = rate is not None
     last = (source.total-1)//layout.piece
     if uploading:
@@ -185,6 +192,8 @@ def serve(admitted):
     running = False
     retry = 0
     wanted = []
+    seed = None
+    checked = False
     try:
         reply()
         while True:
@@ -192,7 +201,21 @@ def serve(admitted):
             op = msg["op"]
             if op == "shutdown":
                 break
-            if op == "run":
+            if seed is not None:
+                if op == "seed_sample":
+                    reply(**seed.counters())
+                    continue
+                check(op == "stop_seed", "terminal seed")
+                seed.close()
+            elif op == "seed":
+                check(limits is not None and not running and checked and not uploading and
+                      wanted == [0] and handle.status().is_seeding, "incomplete seed")
+                published = Path(msg["published"])
+                check(published.is_absolute() and ".." not in published.parts and
+                      not root.samefile(published), "published root")
+                seed = Seed(lt, session, handle, layout, source, published, rate, limits)
+            elif op == "run":
+                checked = False
                 check(not running, "already running")
                 wanted = msg["files"]
                 identity = bytes(msg["identity"])
@@ -260,10 +283,13 @@ def serve(admitted):
             elif op == "recheck":
                 check(not running, "pause first")
                 recheck(root, layout, cancelled)
+                checked = True
             else:
                 raise ValueError("unknown request")
             reply()
     finally:
+        if seed is not None:
+            seed.close()
         if handle is not None and handle.is_valid():
             session.remove_torrent(handle)
         source.stop()
