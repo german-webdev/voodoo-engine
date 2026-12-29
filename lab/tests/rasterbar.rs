@@ -75,6 +75,30 @@ fn offline_boundaries() {
 }
 
 #[test]
+fn shutdown_reply_cannot_mask_failed_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exit_failure.py");
+    // Run the actual offline worker and fail only after its shutdown reply.
+    std::fs::write(
+        &script,
+        b"import runpy, sys\nrunpy.run_path(sys.argv[1], run_name='__main__')\nsys.exit(1)\n",
+    )
+    .unwrap();
+    let owner = Rasterbar::new(
+        if cfg!(windows) { "python" } else { "python3" }.into(),
+        script,
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("bt_worker.py"),
+    );
+    owner.inspect(RAW, &limits()).unwrap();
+    // Replacing a pending inspection must first retire the previous worker.
+    assert!(matches!(
+        owner.inspect(RAW, &limits()),
+        Err(Error::Unconfirmed)
+    ));
+    assert!(owner.admitted_digest().is_none());
+}
+
+#[test]
 fn explicit_consent_and_revocation() {
     let mut b = backend();
     let cancel = AtomicBool::new(true);

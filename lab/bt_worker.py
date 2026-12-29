@@ -59,6 +59,38 @@ def binding():
     return lt
 
 
+def wait_alert(session, kind, reason):
+    deadline = time.monotonic() + 10
+    while True:
+        if any(isinstance(a, kind) for a in session.pop_alerts()):
+            return
+        check(time.monotonic() < deadline, reason)
+        time.sleep(.01)
+
+
+def pause_and_flush(lt, session, handle):
+    # Old alerts cannot acknowledge a new pause or an explicit disk barrier.
+    session.pop_alerts()
+    handle.pause()
+    wait_alert(session, lt.torrent_paused_alert, "pause timeout")
+    status = handle.status()
+    check(status.paused and not status.errc.value(), "pause failed")
+    session.pop_alerts()
+    handle.flush_cache()
+    wait_alert(session, lt.cache_flushed_alert, "flush timeout")
+    status = handle.status()
+    check(status.paused and not status.errc.value() and not status.total_payload_upload,
+          "flush failed")
+
+
+def finished(status, progress, layout, indices, wanted):
+    # On a restart is_finished can describe a previously complete selection.
+    # Do not let a paused or checking snapshot complete the new run.
+    return (not status.paused and status.state not in
+            (status.checking_files, status.checking_resume_data) and status.is_finished and
+            all(progress[indices[i]] == layout.files[i].size for i in wanted))
+
+
 def serve(admitted):
     msg = receive()
     if msg["op"] == "shutdown":
@@ -101,8 +133,7 @@ def serve(admitted):
                 check(not status.errc.value() and not status.total_payload_upload, "session error")
                 progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 observed = msg["files"]
-                done = running and status.is_finished and all(
-                    progress[indices[i]] == layout.files[i].size for i in wanted)
+                done = running and finished(status, progress, layout, indices, wanted)
                 if running and not done and not status.num_peers and time.monotonic() >= retry:
                     handle.connect_peer(PEER)
                     retry = time.monotonic()+1
@@ -112,12 +143,7 @@ def serve(admitted):
                 continue
             elif op == "pause":
                 check(running, "not running")
-                session.pop_alerts()
-                handle.pause()
-                deadline = time.monotonic()+5
-                while not any(isinstance(a, lt.torrent_paused_alert) for a in session.pop_alerts()):
-                    check(time.monotonic() < deadline, "pause timeout")
-                    time.sleep(.01)
+                pause_and_flush(lt, session, handle)
                 running = False
             elif op == "recheck":
                 check(not running, "pause first")

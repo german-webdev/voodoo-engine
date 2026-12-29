@@ -32,6 +32,8 @@ if ! sudo -- /usr/bin/unshare --net /bin/sh -ec '
         "$3/wheel" target/debug/examples/bt_trial
 ' bt-trial "$(id -u)" "$(id -g)" "$work" "$(readlink /proc/self/ns/net)" >"$work/results" 2>"$work/diagnostics"; then
     echo "Live BT trial failed"
+    grep -E '^BT failure (admit|prepare|run|sample|pause|recheck|shutdown)$' "$work/diagnostics" || true
+    grep -Ec '^restart .* blocks' "$work/results" || true
     grep -E '^(Error: [A-Za-z]+|ValueError: [A-Za-z -]+|AssertionError)$' "$work/diagnostics" || true
     grep -E '^ValueError: (unexpected write|unclassified syscall): [a-z0-9_]+$' "$work/diagnostics" || true
     grep -Eo '^[a-zA-Z]+(Error|Exception):' "$work/diagnostics" | sort -u || true
@@ -40,7 +42,8 @@ if ! sudo -- /usr/bin/unshare --net /bin/sh -ec '
     exit 1
 fi
 test "$(grep -c ' observed .* destinations$' "$work/results")" = 4
-test "$(grep -c 'complete .* blocks' "$work/results")" = 30
-test "$(grep -c '^restart .* blocks' "$work/results")" = 10
+test "$(grep -c 'complete .* blocks' "$work/results")" = 40
+test "$(grep -c '^repeat [0-9] complete .* blocks' "$work/results")" = 10
+test "$(grep -c '^restart .* blocks' "$work/results")" = 20
 test "$(grep -c ' refused$' "$work/results")" = 17
-echo "BT-11 lab: 4 isolation controls, 30 initial transfers, 10 restarts, 17 refusals"
+echo "BT-11 lab: 4 isolation controls, 40 initial transfers, 20 restarts, 17 refusals"

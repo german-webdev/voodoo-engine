@@ -4,14 +4,52 @@ from hashlib import sha1, sha256
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from bt_adapter import select
+from bt_worker import finished, pause_and_flush
 from bt_admission import check_subset
 from bt_generate import build
 from bt_recheck import recheck
 from bt_strict import LIMITS, Reader, inspect, match_info, topics
 from bt_verify import P, decode, reference
 from verify import bencode
+
+
+class Synchronization(unittest.TestCase):
+    def test_checking_is_not_completion(self):
+        layout = SimpleNamespace(files=[SimpleNamespace(size=17)])
+        status = SimpleNamespace(paused=False, state=3, checking_files=1,
+                                 checking_resume_data=2, is_finished=True)
+        for state, paused, size, expected in ((1, False, 17, False), (2, False, 17, False),
+                                              (3, True, 17, False), (3, False, 16, False),
+                                              (3, False, 17, True)):
+            status.state, status.paused = state, paused
+            self.assertEqual(finished(status, [size], layout, [0], [0]), expected)
+
+    def test_pause_and_disk_barrier(self):
+        class Paused:
+            pass
+
+        class Flushed:
+            pass
+
+        lt = SimpleNamespace(torrent_paused_alert=Paused, cache_flushed_alert=Flushed)
+        session, handle = Mock(), Mock()
+        handle.status.return_value = SimpleNamespace(
+            paused=True, errc=SimpleNamespace(value=lambda: 0), total_payload_upload=0)
+        session.pop_alerts.side_effect = [[Paused()], [Paused()], [Flushed()], [Flushed()]]
+        pause_and_flush(lt, session, handle)
+        handle.pause.assert_called_once_with()
+        handle.flush_cache.assert_called_once_with()
+        # Stale notifications must not release a barrier whose own event is missing.
+        for events, failure in (([[Paused()], []], "pause timeout"),
+                                ([[], [Paused()], [Flushed()], []], "flush timeout")):
+            session.pop_alerts.side_effect = events
+            with patch("bt_worker.time.monotonic", side_effect=[0, 20, 40]):
+                with self.assertRaisesRegex(ValueError, failure):
+                    pause_and_flush(lt, session, handle)
 
 
 class Strict(unittest.TestCase):
