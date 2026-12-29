@@ -43,11 +43,13 @@ A reset on pause can discard queued bytes in Winsock. The fixed seed now buffers
 
 ## Admission
 
-Require the exact control sets, 40 initial transfers, 20 restarts and 17 refusals. Each accepted transfer requires the independent wire transcript and exact bytes. A process failure, timeout, lost event, unobserved destination or missing worker exit invalidates the run. The reference tracker, uTP and DHT controls say nothing about candidate support for those transports. The candidate uses only the explicit TCP seed.
+Require the exact control sets, 40 initial transfers, 20 restarts and 17 refusals. Each accepted transfer requires the independent wire transcript and exact bytes. A process failure, timeout, lost event, unobserved destination or missing worker exit invalidates the run. The reference tracker, uTP and DHT controls say nothing about candidate support for those transports. The BT-11 candidate matrix uses only the explicit TCP seed.
 
 After the transfers the supervisor requires both [BT-01 source batches](BITTORRENT-RUST.md#source-inspection). The supervisor alone uses the loopback HTTPS fixture. For each batch require the inspector and 37 workers to exit successfully with no observed network destinations. On timeout discard the run and check for surviving workers before reusing the guest. Terminating a direct child does not establish process tree teardown.
 
 After BT-01 require seven [delayed selections](BITTORRENT-RUST.md#delayed-selection) under the same network restrictions. Observe both process lifetimes separately for each magnet.
+
+After BT-02 require all 28 [discovery and transport trials](BITTORRENT-RUST.md#discovery-and-transport). Trace IPv6 socket attempts and kernel destinations as well as IPv4. Only the public uTP and mixed trials permit the fixed loopback listener. Match the inbound test connection against the kernel accept event. For the worker's additional ephemeral TCP socket pair, require a loopback listener, a matching socket attempt, a kernel connect and the reverse accept in the same process. Only this pair's exact ports qualify for internal traffic.
 
 ## Observations
 

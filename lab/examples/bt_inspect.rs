@@ -10,7 +10,7 @@ fn main() {
     if first == "--certificate" {
         // Fresh process-local fixture. The supervisor never stores it in the kit.
         let key = KeyPair::generate().unwrap();
-        let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+        let cert = CertificateParams::new(vec!["127.0.0.1".into(), "::1".into()])
             .unwrap()
             .self_signed(&key)
             .unwrap();

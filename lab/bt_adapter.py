@@ -44,7 +44,7 @@ def select(identity, admitted, wanted, indices, count):
     return priorities
 
 
-def open_handle(lt, admitted, root):
+def open_handle(lt, admitted, root, transport="tcp", host="127.0.0.1"):
     layout = admitted.layout
     params = lt.load_torrent_buffer(admitted.raw)
     indices, count = mapping(lt, params.ti, layout)
@@ -54,11 +54,15 @@ def open_handle(lt, admitted, root):
     params.trackers = []
     params.tracker_tiers = []
     params.save_path = str(root.resolve())
+    check(transport in ("tcp", "utp", "mixed") and host in ("127.0.0.1", "::1"), "transport")
+    check(transport == "tcp" or (not layout.private and host == "127.0.0.1"), "uTP profile")
     session = lt.session(dict(
         enable_dht=False, enable_lsd=False, enable_upnp=False, enable_natpmp=False,
-        listen_interfaces="", outgoing_interfaces="127.0.0.1",
-        enable_incoming_tcp=False, enable_outgoing_utp=False, enable_incoming_utp=False,
-        unchoke_slots_limit=0, out_enc_policy=2, allow_multiple_connections_per_ip=True,
+        listen_interfaces="" if transport == "tcp" else "127.0.0.1:19300",
+        max_retry_port_bind=0, listen_system_port_fallback=False, outgoing_interfaces=host,
+        enable_incoming_tcp=False, enable_outgoing_tcp=transport != "utp",
+        enable_outgoing_utp=transport != "tcp", enable_incoming_utp=False,
+        ignore_limits_on_local_network=False, unchoke_slots_limit=0, out_enc_policy=2, allow_multiple_connections_per_ip=True,
         min_reconnect_time=1, alert_mask=lt.alert.category_t.all_categories,
     ))
     handle = session.add_torrent(params)

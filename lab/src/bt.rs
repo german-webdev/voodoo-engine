@@ -49,6 +49,10 @@ pub enum Discovery {
     /// A single, explicitly approved synthetic seed in the isolated lab.
     LabSeed,
     Tracker(u32),
+    /// Explicit approval of the source's full tier list, public metainfo only.
+    TrackerTiers,
+    /// Both DHT and this fallback tracker must have explicit consent.
+    DhtWithTracker(u32),
     Public {
         dht: bool,
         pex: bool,
@@ -60,10 +64,15 @@ impl Discovery {
     /// On late private metadata, drain public activity and report prior exposure.
     pub fn authorize(self, privacy: Privacy, trackers: u32) -> Result<Self, Error> {
         match self {
-            Self::LabSeed | Self::Public { .. } if privacy == Privacy::Private => {
+            Self::LabSeed | Self::Public { .. } | Self::DhtWithTracker(_)
+                if privacy == Privacy::Private =>
+            {
                 Err(Error::PrivateConflict)
             }
-            Self::Tracker(i) if i >= trackers => Err(Error::Blocked),
+            Self::TrackerTiers if privacy != Privacy::Public || trackers == 0 => {
+                Err(Error::Blocked)
+            }
+            Self::Tracker(i) | Self::DhtWithTracker(i) if i >= trackers => Err(Error::Blocked),
             _ => Ok(self),
         }
     }

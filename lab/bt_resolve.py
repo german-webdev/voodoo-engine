@@ -3,8 +3,10 @@ import socket
 from struct import pack, unpack
 from time import monotonic
 
+from dataclasses import replace
+from bt_discovery import Discovery, PrivateConflict, family, parse_magnet
 from bt_isolated import guard
-from bt_strict import BLOCK, LIMITS, Reader, blank, check, inspect, match_info, topics, verify_layer
+from bt_strict import BLOCK, LIMITS, Reader, blank, check, inspect, match_info, verify_layer
 from bt_wire import HEADER, send
 from verify import bencode
 
@@ -86,7 +88,8 @@ def exchange(sock, requested, deadline, cancelled, limits=LIMITS):
     info = collect(size, lambda i: send(sock, bytes([20, channel]) + bencode(
         {b"msg_type": 0, b"piece": i})), lambda: message(b"\x14\7"))
     layout = match_info(info, requested, limits)
-    check(not layout.private, "private source requires tracker authorization")
+    if layout.private:
+        raise PrivateConflict("private metadata after disclosure")
     layers = {}
     needed = layout.required()
     check(size + sum(32*n+48 for n in needed.values()) <= limits.metadata_bytes,
@@ -111,21 +114,39 @@ def exchange(sock, requested, deadline, cancelled, limits=LIMITS):
     return inspect(b"d4:info" + layout.info + suffix + b"e", limits)
 
 
-def resolve(uri, cancelled, limits=LIMITS):
-    requested = topics(uri)
+def resolve(uri, cancelled, limits=LIMITS, route="seed"):
+    requested, tiers = parse_magnet(uri, route)
     guard()
     deadline = monotonic()+8
-    for attempt in range(3):
-        if cancelled():
-            raise InterruptedError
-        check(monotonic() < deadline, "timeout")
+    topic = (requested.get(b"btih") or requested[b"btmh"])[:20]
+    source = Discovery(route, topic, tiers, 1)
+    if cancelled():
+        raise InterruptedError
+    resolved = False
+    try:
+        peer = source.start()
+        for attempt in range(3):
+            if cancelled():
+                raise InterruptedError
+            check(monotonic() < deadline, "timeout")
+            try:
+                with socket.socket(family(peer[0])) as sock:
+                    sock.settimeout(1)
+                    sock.connect(peer)
+                    admitted = exchange(sock, requested, deadline, cancelled, limits)
+                    result = replace(admitted, tiers=tiers, v2_topic=b"btih" not in requested)
+                    resolved = True
+                    return result
+            except (InterruptedError, PrivateConflict):
+                raise
+            except (ValueError, OSError):
+                if attempt == 2:
+                    raise ValueError("metadata unavailable") from None
+    finally:
         try:
-            with socket.socket() as sock:
-                sock.settimeout(1)
-                sock.connect(PEER)
-                return exchange(sock, requested, deadline, cancelled, limits)
-        except InterruptedError:
-            raise
-        except (ValueError, OSError):
-            if attempt == 2:
-                raise ValueError("metadata unavailable") from None
+            source.stop()
+        except (OSError, ValueError):
+            # Preserve the original failure, especially disclosure or cancellation.
+            # A failed stopped announce must still veto a successful resolution.
+            if resolved:
+                raise

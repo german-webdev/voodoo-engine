@@ -18,6 +18,104 @@ from verify import bencode
 
 
 class Corpus(unittest.TestCase):
+    def test_discovery_consent(self):
+        from bt_discovery import Discovery, V4, V6, parse_magnet, peer_list
+        url = b"http://127.0.0.1:19082/announce"
+        topic = bytes(20)
+        magnet = b"magnet:?xt=urn:btih:"+b"a"*40+b"&tr="+url
+        self.assertEqual(parse_magnet(magnet, 0)[1], ((url,),))
+        for route in ("dht", "seed", "tiers", True):
+            with self.assertRaises(ValueError):
+                parse_magnet(magnet, route)
+        for route in ("tiers", 1, {"fallback": 1}):
+            with self.assertRaises(ValueError):
+                Discovery(route, topic, ((url, b"http://outside.invalid/announce"),), 1)
+        for peer in ([{b"ip": V4.encode(), b"port": 53}], b"short",
+                     socket.inet_aton(V4)+b"\x4b\x03"+socket.inet_aton("192.0.2.1")+b"\x4b\x03"):
+            with self.assertRaises(ValueError):
+                peer_list({b"peers": peer}, V4)
+        self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
+
+    def test_direct_seed_requires_its_own_grant(self):
+        from bt_discovery import Dht, Discovery, V4, V6, peer_list
+        for host, family in ((V4, socket.AF_INET), (V6, socket.AF_INET6)):
+            direct = socket.inet_pton(family, host)+(19200).to_bytes(2, "big")
+            for peers in (direct, [{b"ip": host.encode(), b"port": 19200}]):
+                with self.assertRaises(ValueError):
+                    peer_list({b"peers": peers}, host)
+        dht = Dht()
+        reply = {b"values": [socket.inet_aton(V4)+(19200).to_bytes(2, "big")], b"token": b"yes"}
+        with patch("bt_discovery.socket.socket"), patch.object(dht, "query", return_value=reply) as query:
+            with self.assertRaises(ValueError):
+                dht.lookup(bytes(20))
+            self.assertEqual(query.call_count, 1)
+        with patch("bt_discovery.guard"):
+            self.assertEqual(Discovery("seed", bytes(20), (), 1).start(), (V4, 19200))
+
+    def test_stopped_failure_preserves_disclosure_and_cancel(self):
+        from bt_resolve import resolve, PrivateConflict
+        uri = b"magnet:?xt=urn:btih:"+b"a"*40+b"&tr=http://127.0.0.1:19082/announce"
+        for cleanup in (ValueError, OSError):
+            for failure in (PrivateConflict, InterruptedError, None):
+                with patch("bt_resolve.guard"), patch("bt_resolve.socket.socket"), \
+                        patch("bt_resolve.Discovery") as discover, patch("bt_resolve.replace"), \
+                        patch("bt_resolve.exchange", side_effect=failure):
+                    source = discover.return_value
+                    source.start.return_value = ("127.0.0.1", 19203)
+                    source.stop.side_effect = cleanup("cleanup")
+                    with self.assertRaises(failure or cleanup) as error:
+                        resolve(uri, lambda: False, route=0)
+                    self.assertIs(type(error.exception), failure or cleanup)
+                    source.stop.assert_called_once_with()
+
+    def test_dht_cache_and_consent(self):
+        from bt_discovery import Dht, Discovery, V4
+        url = b"http://127.0.0.1:19082/announce"
+        topic = bytes(20)
+        for last in (None, b"broken", ("192.0.2.1", 19102), 53, 19102):
+            dht = Dht()
+            dht.last = last
+            reply = {b"values": [socket.inet_aton(V4)+b"\x4b\x03"]}
+            with patch("bt_discovery.socket.socket"), patch.object(dht, "query", return_value=reply) as query:
+                self.assertEqual(dht.lookup(topic), (V4, 19203))
+                self.assertEqual(query.call_count, 1)
+                self.assertEqual(query.call_args.args[1], 19102 if last == 19102 else 19100)
+        with self.assertRaises(ValueError):
+            Discovery({"fallback": 1}, topic, ((url,),), 1)
+        with self.assertRaises(ValueError):
+            Discovery({"fallback": 0}, topic, ((b"http://[::1]:19082/announce",),), 1)
+        self.assertEqual(Discovery("dht", topic, ((url,),), 1).targets, [])
+
+    def test_discovery_observer(self):
+        from bt_network import audit
+        end = "+++ exited with 0 +++"
+        trace = ('connect(5<TCPv6:[10]>, {sa_family=AF_INET6, sin6_port=htons(19082), '
+                 'inet_pton(AF_INET6, "::1", &sin6_addr)}, 28) = 0')
+        expected = {("TCP", "connect", "::1", 19082)}
+        audit([[trace, end]], expected, set())
+        for extra in (trace.replace("::1", "::2"), trace.replace("19082", "53"),
+                      "listen(5<TCP:[10]>, 5) = 0", "write(8<TCP:[11]>, ..., 1) = 1",
+                      "accept(5<TCP:[127.0.0.1:19300]>, NULL, NULL) = -1 EAGAIN (retry)"):
+            with self.assertRaises(ValueError):
+                audit([[trace, extra, end]], expected, set())
+
+    def test_transport_listener(self):
+        from bt_network import audit
+        allowed = {("UDP", "sendto", "127.0.0.1", 19203)}
+        local = 'sin_port=htons(19300), sin_addr=inet_addr("127.0.0.1")'
+        for name in ("123", "127.0.0.1:19300"):
+            lines = [f"bind(9<TCP:[123]>, {{{local}}}, 16) = 0",
+                     f"listen(9<TCP:[{name}]>, 5) = 0",
+                     f"accept(9<TCP:[{name}]>, NULL, NULL) = 10<TCP:[456]>",
+                     'sendto(11<UDP:[789]>, ..., 20, 0, {'+local.replace("19300", "19203")+'}, 16) = 20',
+                     "+++ exited with 0 +++"]
+            audit([lines], allowed, set())
+            for i, old, new in ((0, "19300", "19301"), (1, "9<", "8<"), (2, name, "222")):
+                bad = lines.copy()
+                bad[i] = bad[i].replace(old, new)
+                with self.assertRaises(ValueError):
+                    audit([bad], allowed, set())
+
     def test_inventory(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work) / "inputs"

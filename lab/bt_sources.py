@@ -43,7 +43,7 @@ def cases(inputs):
             yield bencode(item), 0, "invalid"
 
 
-def tls_contexts(owner, wd):
+def tls_contexts(owner, wd, export=False):
     cert = subprocess.check_output([owner, "--certificate"], cwd=wd, timeout=10)
     path = wd/"fixture.pem"
     path.write_bytes(cert)
@@ -51,7 +51,10 @@ def tls_contexts(owner, wd):
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.load_cert_chain(path)
         client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        client.load_verify_locations(cadata=cert.partition(b"-----BEGIN PRIVATE KEY-----")[0].decode())
+        public = cert.partition(b"-----BEGIN PRIVATE KEY-----")[0]
+        client.load_verify_locations(cadata=public.decode())
+        if export:
+            (wd/"origin.pem").write_bytes(public)
     finally:
         path.unlink()
     return server, client

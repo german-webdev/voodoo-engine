@@ -32,6 +32,9 @@ def frames(sock, events):
     while True:
         try:
             chunk = sock.recv(65540)
+        except TimeoutError:
+            require(not pending, "partial frame at timeout")
+            raise
         except ConnectionResetError:
             if pending or sys.platform != "win32" or "block" not in events[start:]:
                 raise
@@ -52,6 +55,7 @@ def frames(sock, events):
 def seed(listener, done, top, files, events, wd, fault, requested):
     meta = top[b"info"]
     info = bencode(meta)
+    peer_id = b"Y"*20 if fault == "corrupt-peer" else SEED
     topics = set()
     if b"pieces" in meta:
         topics.add(sha1(info).digest())
@@ -62,6 +66,9 @@ def seed(listener, done, top, files, events, wd, fault, requested):
         data = b"".join(files.values())
     count = (len(data)+P-1)//P
     bits = ((1 << count)-1) << (-count % 8)
+    if fault == "corrupt-peer":
+        require(count == 2, "corruption fixture")
+        bits = 0x80
     while not done.done():
         try:
             sock, _ = listener.accept()
@@ -71,20 +78,23 @@ def seed(listener, done, top, files, events, wd, fault, requested):
             sock.settimeout(8)
             hello = take(sock, 68)
             require(hello[:20] == HEADER and hello[28:48] in topics, "peer identity")
+            if fault == "btmh":
+                require(hello[28:48] == sha256(info).digest()[:20], "unexpected hybrid topic")
             ext = bytearray(8)
             ext[5] = 16
             if len(topics) == 2:
                 ext[7] = hello[27] & 16
-            sock.sendall(HEADER + ext + hello[28:48] + SEED)
+            sock.sendall(HEADER + ext + hello[28:48] + peer_id)
             send(sock, b"\x05" + bits.to_bytes((count+7)//8, "big"))
             send(sock, b"\x14\0" + bencode({b"m": {b"ut_metadata": 3}, b"metadata_size": len(info)}))
             send(sock, b"\1")
             channel = None
             for msg in frames(sock, events):
                 if msg.startswith(b"\x14\0"):
-                    channel = decode(msg[2:])[b"m"][b"ut_metadata"]
+                    channel = decode(msg[2:])[b"m"].get(b"ut_metadata")
                 elif msg.startswith(b"\x14\3"):
-                    require(fault != "resolved", "metadata repeated after admission")
+                    require(fault != "resolved" and type(channel) is int and 0 < channel < 256,
+                            "unexpected metadata request")
                     query = decode(msg[2:])
                     i = query[b"piece"]
                     require(query[b"msg_type"] == 0 and 0 <= i*16384 < len(info), "metadata")
@@ -127,10 +137,22 @@ def seed(listener, done, top, files, events, wd, fault, requested):
                     if "metadata" in events and top.get(b"piece layers"):
                         require("proof" in events, "payload before good proof")
                     index, start, n = unpack("!III", msg[1:])
+                    if fault == "recheck":
+                        requested.add(index)
                     offset = index*P+start
                     block = data[offset:offset+n]
                     require(0 < n <= 16384 and start+n <= P and len(block) == n, "block")
+                    if fault == "corrupt-peer" and not events:
+                        block = bytes([block[0] ^ 1])+block[1:]
+                        events.append(("corrupt", index, start))
+                        send(sock, b"\7" + msg[1:9] + block)
+                        events.append("duplicate")
+                    if fault == "corrupt-peer" and start+n == P:
+                        from time import sleep
+                        sleep(.05)
                     send(sock, b"\7" + msg[1:9] + block)
+                    if fault == "repair-peer":
+                        events.append(("repair", index, start))
                     events.append("block")
                 elif msg.startswith(b"\7"):
                     raise ValueError("unexpected upload")
@@ -291,3 +313,9 @@ if __name__ == "__main__":
         sources(Path(sys.argv[3]).resolve())
         from bt_magnets import suite as magnets
         magnets(cmd, seed, check_subset)
+        from bt_routes import suite as routes
+        with tempfile.TemporaryDirectory() as work:
+            inputs = Path(work)/"inputs"
+            build(inputs)
+            inventory(inputs, full=False)
+            routes(cmd, Path(sys.argv[3]).resolve(), inputs, seed, check_subset)

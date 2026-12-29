@@ -236,6 +236,7 @@ class Admitted:
     raw: bytes
     layout: Layout
     tiers: tuple
+    v2_topic: bool = False
 
     @property
     def identity(self):
