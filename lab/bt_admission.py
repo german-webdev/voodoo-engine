@@ -78,6 +78,8 @@ def seed(listener, done, top, files, events, wd, fault, requested):
             sock.settimeout(8)
             hello = take(sock, 68)
             require(hello[:20] == HEADER and hello[28:48] in topics, "peer identity")
+            if fault == "btmh":
+                require(hello[28:48] == sha256(info).digest()[:20], "unexpected hybrid topic")
             ext = bytearray(8)
             ext[5] = 16
             if len(topics) == 2:

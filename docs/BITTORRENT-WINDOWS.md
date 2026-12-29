@@ -49,7 +49,7 @@ After the transfers the supervisor requires both [BT-01 source batches](BITTORRE
 
 After BT-01 require seven [delayed selections](BITTORRENT-RUST.md#delayed-selection) under the same network restrictions. Observe both process lifetimes separately for each magnet.
 
-After BT-02 require all 26 [discovery and transport trials](BITTORRENT-RUST.md#discovery-and-transport). Trace IPv6 socket attempts and kernel destinations as well as IPv4. Only the public uTP and mixed trials permit the fixed loopback listener. Match the inbound test connection against the kernel accept event. For the worker's additional ephemeral TCP socket pair, require a loopback listener, a matching socket attempt, a kernel connect and the reverse accept in the same process. Only this pair's exact ports qualify for internal traffic.
+After BT-02 require all 28 [discovery and transport trials](BITTORRENT-RUST.md#discovery-and-transport). Trace IPv6 socket attempts and kernel destinations as well as IPv4. Only the public uTP and mixed trials permit the fixed loopback listener. Match the inbound test connection against the kernel accept event. For the worker's additional ephemeral TCP socket pair, require a loopback listener, a matching socket attempt, a kernel connect and the reverse accept in the same process. Only this pair's exact ports qualify for internal traffic.
 
 ## Observations
 

@@ -19,7 +19,7 @@ TRACKERS = {
     for host, label in ((V4, V4), (V6, "[::1]"))
     for scheme in ("http", "https", "udp") for port in range(19080, 19086)
 }
-SEEDS = (19200, 19203, 19204)
+DISCOVERED_PORTS = (19203, 19204)
 NODES = (19100, 19101, 19102)
 
 
@@ -48,7 +48,7 @@ def family(host):
 
 
 def endpoint(host, port):
-    check(host in (V4, V6) and type(port) is int and port in SEEDS, "unapproved peer")
+    check(host in (V4, V6) and type(port) is int and port in DISCOVERED_PORTS, "unapproved peer")
     return host, port
 
 
@@ -221,6 +221,7 @@ class Discovery:
         if type(route) is int:
             check(0 <= route < len(urls) and urls[route] in TRACKERS, "tracker consent")
             self.targets = [TRACKERS[urls[route]]]
+            check(not fallback or self.targets[0][1] == V4, "DHT fallback family")
         elif route == "tiers":
             check(0 < len(urls) <= 6 and all(url in TRACKERS for url in urls), "tiers")
             self.targets = [TRACKERS[url] for url in urls]

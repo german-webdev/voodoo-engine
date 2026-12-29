@@ -36,6 +36,38 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_direct_seed_requires_its_own_grant(self):
+        from bt_discovery import Dht, Discovery, V4, V6, peer_list
+        for host, family in ((V4, socket.AF_INET), (V6, socket.AF_INET6)):
+            direct = socket.inet_pton(family, host)+(19200).to_bytes(2, "big")
+            for peers in (direct, [{b"ip": host.encode(), b"port": 19200}]):
+                with self.assertRaises(ValueError):
+                    peer_list({b"peers": peers}, host)
+        dht = Dht()
+        reply = {b"values": [socket.inet_aton(V4)+(19200).to_bytes(2, "big")], b"token": b"yes"}
+        with patch("bt_discovery.socket.socket"), patch.object(dht, "query", return_value=reply) as query:
+            with self.assertRaises(ValueError):
+                dht.lookup(bytes(20))
+            self.assertEqual(query.call_count, 1)
+        with patch("bt_discovery.guard"):
+            self.assertEqual(Discovery("seed", bytes(20), (), 1).start(), (V4, 19200))
+
+    def test_stopped_failure_preserves_disclosure_and_cancel(self):
+        from bt_resolve import resolve, PrivateConflict
+        uri = b"magnet:?xt=urn:btih:"+b"a"*40+b"&tr=http://127.0.0.1:19082/announce"
+        for cleanup in (ValueError, OSError):
+            for failure in (PrivateConflict, InterruptedError, None):
+                with patch("bt_resolve.guard"), patch("bt_resolve.socket.socket"), \
+                        patch("bt_resolve.Discovery") as discover, patch("bt_resolve.replace"), \
+                        patch("bt_resolve.exchange", side_effect=failure):
+                    source = discover.return_value
+                    source.start.return_value = ("127.0.0.1", 19203)
+                    source.stop.side_effect = cleanup("cleanup")
+                    with self.assertRaises(failure or cleanup) as error:
+                        resolve(uri, lambda: False, route=0)
+                    self.assertIs(type(error.exception), failure or cleanup)
+                    source.stop.assert_called_once_with()
+
     def test_dht_cache_and_consent(self):
         from bt_discovery import Dht, Discovery, V4
         url = b"http://127.0.0.1:19082/announce"
@@ -50,6 +82,8 @@ class Corpus(unittest.TestCase):
                 self.assertEqual(query.call_args.args[1], 19102 if last == 19102 else 19100)
         with self.assertRaises(ValueError):
             Discovery({"fallback": 1}, topic, ((url,),), 1)
+        with self.assertRaises(ValueError):
+            Discovery({"fallback": 0}, topic, ((b"http://[::1]:19082/announce",),), 1)
         self.assertEqual(Discovery("dht", topic, ((url,),), 1).targets, [])
 
     def test_discovery_observer(self):

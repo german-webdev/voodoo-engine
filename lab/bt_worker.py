@@ -104,12 +104,20 @@ def serve(admitted):
     root = Path(msg["root"])
     lt = binding()
     layout = admitted.layout
-    source = Discovery(route, (layout.v1 or layout.v2)[:20], admitted.tiers,
+    topic = layout.v2 if admitted.v2_topic else layout.v1 or layout.v2
+    source = Discovery(route, topic[:20], admitted.tiers,
                        sum(f.size for f in layout.files))
     host = source.targets[0][1] if source.targets else V4
     check(all(t[1] == host for t in source.targets), "mixed address families")
     session, handle, indices, count = open_handle(lt, admitted, root, msg["transport"], host)
     fallback = msg["transport"] == "mixed"
+    def connect(peer):
+        # Preserve the binding's default flags and set pex_lt_v2 for a v2-only topic.
+        if admitted.v2_topic:
+            handle.connect_peer(peer, 0, 0x8d)
+        else:
+            handle.connect_peer(peer)
+
     peer = None
     running = False
     retry = 0
@@ -136,7 +144,7 @@ def serve(admitted):
                     time.sleep(.01)
                 peer = source.start(handle.status().total_wanted_done)
                 handle.resume()
-                handle.connect_peer(peer)
+                connect(peer)
                 last_payload = handle.status().total_payload_download
                 last_change = time.monotonic()
                 running = True
@@ -157,13 +165,13 @@ def serve(admitted):
                         pause_and_flush(lt, session, handle)
                         session.apply_settings(dict(enable_outgoing_utp=False))
                         handle.resume()
-                        handle.connect_peer(peer)
+                        connect(peer)
                         retry = now+1
                         fallback = False
                 if running and not done and not status.num_peers and time.monotonic() >= retry:
                     if source.candidates:
                         peer = source.candidates.pop(0)
-                    handle.connect_peer(peer)
+                    connect(peer)
                     retry = time.monotonic()+1
                 session.pop_alerts()
                 reply(verified=sum(progress[indices[i]] for i in observed),

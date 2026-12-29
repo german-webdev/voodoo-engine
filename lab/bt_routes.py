@@ -189,7 +189,7 @@ def challenge(listener, done, top, files, events, wd, requested, seed):
 
 
 def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.0.0.1",
-          private=False, magnet=False, token=b"verified"):
+          private=False, magnet=False, token=b"verified", btmh=False):
     guard()
     resume = scenario == "recheck"
     fixture = "ve-large.bin" if resume else "ve-set"
@@ -197,7 +197,7 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
     files = expected(inputs, fixture)
     top = decode((inputs/(name+".torrent")).read_bytes())
     info = bencode(top[b"info"])
-    topic = (sha256(info) if kind == "v2" else sha1(info)).digest()[:20]
+    topic = (sha256(info) if kind == "v2" or btmh else sha1(info)).digest()[:20]
     dht = scenario == "dht"
     scheme = scenario if scenario in ("https", "udp") else "http"
     label = "[::1]" if host == "::1" else host
@@ -214,7 +214,7 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
     if scenario == "fallback":
         mode = "--fallback"
     if magnet:
-        raw = (inputs/(name+".magnet")).read_bytes()
+        raw = (inputs/(name+("-btmh" if btmh else "")+".magnet")).read_bytes()
         if not dht:
             raw += b"&tr="+quote_from_bytes(url, safe="").encode()
         digest = sha256(bencode({k: v for k, v in top.items()
@@ -286,7 +286,7 @@ def trial(cmd, inspector, inputs, seed, check_subset, kind, scenario, host="127.
                                         requested, seed))
             elif scenario != "utp":
                 jobs.append(pool.submit(seed, listen(19203), done, top, files, events, wd,
-                                        "recheck" if resume else "", requested))
+                                        "recheck" if resume else "btmh" if btmh else "", requested))
             answer = observe([*cmd, mode], wd, allowed, ports)
         finally:
             done.set_result(None)
@@ -351,6 +351,8 @@ def suite(cmd, inspector, inputs, seed, check_subset):
     for kind in ("v1", "v2", "hybrid"):
         run(kind, "compact", private=True)
     run("hybrid", "compact", magnet=True)
+    run("hybrid", "compact", magnet=True, btmh=True)
+    run("hybrid", "dht", magnet=True, btmh=True)
     run("v2", "dht", magnet=True)
     run("v1", "dht", token=None)
     run("hybrid", "dht", token=1)

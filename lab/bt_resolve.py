@@ -122,6 +122,7 @@ def resolve(uri, cancelled, limits=LIMITS, route="seed"):
     source = Discovery(route, topic, tiers, 1)
     if cancelled():
         raise InterruptedError
+    resolved = False
     try:
         peer = source.start()
         for attempt in range(3):
@@ -133,11 +134,19 @@ def resolve(uri, cancelled, limits=LIMITS, route="seed"):
                     sock.settimeout(1)
                     sock.connect(peer)
                     admitted = exchange(sock, requested, deadline, cancelled, limits)
-                    return replace(admitted, tiers=tiers)
+                    result = replace(admitted, tiers=tiers, v2_topic=b"btih" not in requested)
+                    resolved = True
+                    return result
             except (InterruptedError, PrivateConflict):
                 raise
             except (ValueError, OSError):
                 if attempt == 2:
                     raise ValueError("metadata unavailable") from None
     finally:
-        source.stop()
+        try:
+            source.stop()
+        except (OSError, ValueError):
+            # Preserve the original failure, especially disclosure or cancellation.
+            # A failed stopped announce must still veto a successful resolution.
+            if resolved:
+                raise
