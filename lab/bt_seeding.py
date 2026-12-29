@@ -19,8 +19,29 @@ from bt_wire import HOST, bencode, send
 
 def witness(listener, topic, data, wd, name, mode, received):
     upload(listener, topic, data, wd/"verified")
+    if mode == "satisfied":
+        return
+    segments = 2 if mode in ("restart", "resume-time") else 1
+    for part in range(segments):
+        start = monotonic()
+        chunk = []
+        elapsed = segment(listener, topic, data, wd, name, mode, chunk, len(received), start)
+        received.append((len(chunk), elapsed))
+        if mode == "pause-change":
+            # The first connection has closed. Replace the file with identical bytes.
+            path = wd/"published"/name
+            path.rename(wd/"original")
+            path.write_bytes(data)
+    if mode in ("first", "time", "resume-time"):
+        require(1.75 <= sum(duration for _, duration in received) <= 2.25, "peer time limit")
+
+
+def segment(listener, topic, data, wd, name, mode, received, part, waiting):
     path = wd/"published"/name
     with hello(listener, topic, False) as sock:
+        if part:
+            require(monotonic()-waiting >= 2.1, "pause duration")
+        connected = monotonic()
         require(path.read_bytes() == data, "published result")
         send(sock, b"\5\0")
         send(sock, b"\2")
@@ -34,11 +55,11 @@ def witness(listener, topic, data, wd, name, mode, received):
                 require(ready and not received, "seed unchoke")
                 began = monotonic()
                 for start in range(0, P, B):
-                    send(sock, b"\6"+pack("!III", 0, start, B))
+                    send(sock, b"\6"+pack("!III", part, start, B))
             elif message[:1] == b"\7":
                 piece, start = unpack("!II", message[1:9])
-                require(piece == 0 and start == len(received)*B and
-                        message[9:] == data[start:start+B], "seed block")
+                require(piece == part and start == len(received)*B and
+                        message[9:] == data[part*P+start:part*P+start+B], "seed block")
                 received.append(monotonic()-began)
                 events.append("block")
                 if mode == "edit":
@@ -54,6 +75,7 @@ def witness(listener, topic, data, wd, name, mode, received):
                     path.write_bytes(bytes(len(data)))
             else:
                 raise ValueError("unexpected seed frame")
+    elapsed = monotonic()-connected
     require(received and received[-1] >= len(received)*B/65536-.15, "seed rate")
     if mode == "edit":
         require(path.read_bytes() == data[:-1]+bytes([data[-1] ^ 1]), "unexpected repair")
@@ -62,6 +84,7 @@ def witness(listener, topic, data, wd, name, mode, received):
                 (wd/"original").read_bytes() == data, "published repair")
     else:
         require(path.read_bytes() == data, "published mutation")
+    return elapsed
 
 
 def trial(cmd, inputs, kind, mode):
@@ -85,27 +108,55 @@ def trial(cmd, inputs, kind, mode):
             return Listener(bind(stack, HOST, port), ports, HOST)
 
         server = pool.submit(tracker, listen(19082), done, topic, 19082, 19203, events)
-        peer = pool.submit(witness, listen(19203), topic, data, wd, name, mode, received)
+        seed_listener = listen(19203)
+        peer = pool.submit(witness, seed_listener, topic, data, wd, name, mode, received)
         try:
-            answer = observe([*cmd, "--seed-"+mode], wd, allowed, ports, 40)
+            restart = mode in ("restart", "resume-time", "pause-change")
+            answer = observe([*cmd, "--seed-"+mode], wd, allowed, ports, 40, workers=1+int(restart))
+            seed_listener.sock.setblocking(False)
+            try:
+                unexpected, _ = seed_listener.accept()
+            except BlockingIOError:
+                pass
+            else:
+                unexpected.close()
+                raise ValueError("unexpected seed connection")
         finally:
             done.set_result(True)
             peer.result()
             server.result()
-        sent = P+len(received)*B
+        received = [count for count, _ in received]
+        sent = P+sum(received)*B
+        pause, extra = [], []
+        if restart:
+            require(received and received[0] >= 3, "missing first segment")
+            if mode == "pause-change":
+                require(len(received) == 1 and (wd/"original").read_bytes() == data and
+                        (wd/"published"/name).read_bytes() == data, "paused replacement")
+            else:
+                require(len(received) == 2 and received[1] > 0, "missing restart")
+            carried = P+received[0]*B
+            pause = ["paused", str(carried)]
+            if mode != "pause-change":
+                extra = [(b"stopped", carried), (b"started", carried)]
         reason = {"change": "changed", "edit": "changed", "manual": "manual", "ratio": "ratio",
-                  "last": "ratio", "first": "time", "time": "time"}[mode]
+                  "last": "ratio", "first": "time", "restart": "ratio", "resume-time": "time",
+                  "satisfied": "ratio", "time": "time", "pause-change": "changed"}[mode]
         seconds = int(answer[-2])
         require(answer == ["admitted", sha256(raw).hexdigest(), "uploaded", str(P), "published",
-                           "stopped", reason, str(sent), str(seconds), "staged"], "seed result")
-        require(events == [(19082, event, n) for event, n in (
-            (b"started", 0), (b"stopped", P), (b"started", P), (b"stopped", sent))],
-            "seed tracker counters")
-        if reason == "ratio":
+                           *pause, "stopped", reason, str(sent), str(seconds), "staged"], "seed result")
+        announces = [(b"started", 0), (b"stopped", P)]
+        if mode != "satisfied":
+            announces.extend([(b"started", P), *extra, (b"stopped", sent)])
+        require(events == [(19082, event, n) for event, n in announces], "seed tracker counters")
+        if mode == "satisfied":
+            require(sent == P and seconds == 0 and (wd/"published"/name).read_bytes() == data,
+                    "already satisfied")
+        elif reason == "ratio":
             require(sent == 3*P//2, "ratio limit")
         elif reason == "time":
             require(seconds == 2 and sent < 3*P//2, "time limit")
-        else:
+        elif mode != "pause-change":
             require(sent == P+B, "seed stop")
         print("Read-only lab", kind, mode, "passed", flush=True)
 
@@ -113,5 +164,6 @@ def trial(cmd, inputs, kind, mode):
 def suite(cmd, inputs):
     for kind in ("v1", "v2", "hybrid"):
         trial(cmd, inputs, kind, "ratio")
-    for mode in ("first", "last", "manual", "time", "change", "edit"):
+        trial(cmd, inputs, kind, "restart")
+    for mode in ("pause-change", "satisfied", "resume-time", "first", "last", "manual", "time", "change", "edit"):
         trial(cmd, inputs, "hybrid", mode)

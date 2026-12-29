@@ -36,6 +36,39 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_paused_clock_and_replaced_result(self):
+        from bt_readonly import Seed, Stopped
+        seed = Seed.__new__(Seed)
+        seed.stop = Mock()
+        seed.stop.is_set.return_value = False
+        seed.carried, seed.started, seed.end = 750_000_000, 20, None
+        seed.seconds, seed.ratio = 2, 0
+        with patch("bt_readonly.monotonic", return_value=21.25):
+            with self.assertRaisesRegex(Stopped, "time"):
+                seed.tick()
+        seed.end = 21.25
+        with patch("bt_readonly.monotonic", return_value=80):
+            self.assertEqual(seed.elapsed(), 2_000_000_000)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            (root/"result").write_bytes(b"abc")
+            layout = Mock(files=[Mock(path=("result",))])
+            source = Mock(total=3)
+            stopped = Seed(None, None, None, layout, source, root, 65536, (2, 0), [3, 5, "0"*64])
+            stopped.close()
+            self.assertEqual(stopped.counters()["state"], "changed")
+            self.assertEqual(stopped.elapsed(), 5)
+            source.start.assert_not_called()
+
+    def test_worker_count(self):
+        from bt_network import audit
+        trace = ['execve("/test", [], []) = 0', "+++ exited with 0 +++"]
+        audit([trace]*3, set(), set(), 3)
+        with self.assertRaisesRegex(ValueError, "missing process evidence"):
+            audit([trace]*2, set(), set(), 3)
+        with self.assertRaisesRegex(ValueError, "unexpected launch"):
+            audit([trace[:1]+trace], set(), set(), 2)
+
     def test_read_only_snapshot(self):
         from bt_readonly import Seed, Stopped, stamp
         with tempfile.TemporaryDirectory() as work:

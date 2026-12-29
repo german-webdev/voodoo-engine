@@ -192,7 +192,12 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
         ],
         Some("seed_sample") => {
             if value["uploaded"].as_u64().is_none()
-                || value["seconds"].as_u64().is_none()
+                || value["elapsed"].as_u64().is_none()
+                || ["file_id", "staging_id"].iter().any(|key| {
+                    value[*key]
+                        .as_str()
+                        .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
                 || !matches!(value["peers"].as_u64(), Some(0 | 1))
                 || !matches!(
                     value["state"].as_str(),
@@ -201,7 +206,14 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             {
                 return Err(Error::Unconfirmed);
             }
-            &["uploaded", "seconds", "state", "peers"]
+            &[
+                "uploaded",
+                "elapsed",
+                "file_id",
+                "staging_id",
+                "state",
+                "peers",
+            ]
         }
         Some("sample") => {
             if !value["done"].is_boolean()
@@ -271,6 +283,7 @@ fn route(discovery: Discovery) -> Result<Value> {
 }
 
 struct Pending {
+    local: Option<(Vec<u8>, Limits)>,
     reservable: bool,
     resolved_by: Option<Discovery>,
     manifest: Manifest,
@@ -376,6 +389,7 @@ impl Rasterbar {
         let reservable = report["reservable"].as_bool().ok_or(Error::Unconfirmed)?;
         let manifest = manifest(report)?;
         self.pending.replace(Some(Pending {
+            local: (reservable && cancel.is_none()).then(|| (raw.to_vec(), limits.clone())),
             reservable,
             resolved_by,
             manifest: manifest.clone(),
@@ -546,11 +560,22 @@ impl BtBackend for Rasterbar {
         }
         let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
-        pending.worker.call(
-            json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport,"rate":rate,"seed":seed}),
-            &[],
-            None,
-        )?;
+        let request = json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport,"rate":rate,"seed":seed});
+        pending.worker.call(request.clone(), &[], None)?;
+        let restart = pending
+            .local
+            .filter(|_| seed.is_some())
+            .map(|(raw, limits)| Restart {
+                adapter: Rasterbar::new(
+                    self.python.clone(),
+                    self.script.clone(),
+                    self.module.clone(),
+                ),
+                raw,
+                limits,
+                request,
+                staging: grant.staging_root.to_owned(),
+            });
         // Failed shutdown (including implicit drop) cannot release the task.
         let active = Rc::new(Cell::new(true));
         self.epochs
@@ -565,7 +590,9 @@ impl BtBackend for Rasterbar {
             can_upload: rate.is_some(),
             can_seed: seed.is_some(),
             checked: false,
-            published: false,
+            restart,
+            published: None,
+            suspended: None,
             total,
             running: false,
         }))
@@ -591,11 +618,9 @@ fn lease(root: &Path) -> Result<fs::File> {
 const LEASE: &str = ".#ve31-lock";
 
 #[cfg(windows)]
-fn lease(root: &Path) -> Result<fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE,
-    };
+fn check_root(root: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     if !root.is_absolute() || root.to_str().is_none() {
         return Err(Error::Storage);
     }
@@ -615,6 +640,14 @@ fn lease(root: &Path) -> Result<fs::File> {
     {
         return Err(Error::Storage);
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn lease(root: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    check_root(root)?;
     fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -656,6 +689,12 @@ fn single_link(_: &Path, meta: &fs::Metadata) -> bool {
 #[cfg(any(windows, target_os = "linux"))]
 fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
     let lock = lease(root)?;
+    check_tree(root, manifest)?;
+    Ok(lock)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn check_tree(root: &Path, manifest: &Manifest) -> Result<()> {
     // Only the supervisor can create or mutate the disposable tree.
     let mut permitted = HashMap::new();
     for file in &manifest.files {
@@ -693,7 +732,12 @@ fn claim(root: &Path, manifest: &Manifest) -> Result<fs::File> {
             }
         }
     }
-    Ok(lock)
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn check_tree(_: &Path, _: &Manifest) -> Result<()> {
+    Err(Error::Unsupported)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -715,6 +759,45 @@ fn exclusive_grant_until_drop() {
     drop(lease(&root).unwrap());
 }
 
+// Kept by one owner and never exported as an untrusted resume blob.
+struct Restart {
+    adapter: Rasterbar,
+    raw: Vec<u8>,
+    limits: Limits,
+    request: Value,
+    staging: PathBuf,
+}
+
+impl Restart {
+    fn reopen(&mut self, manifest: &Manifest, history: &Value) -> Result<Worker> {
+        if self.adapter.inspect(&self.raw, &self.limits)? != *manifest {
+            return Err(Error::Unconfirmed);
+        }
+        let mut pending = self
+            .adapter
+            .pending
+            .get_mut()
+            .take()
+            .ok_or(Error::Unconfirmed)?;
+        #[cfg(windows)]
+        check_root(&self.staging)?;
+        #[cfg(target_os = "linux")]
+        if self.staging.canonicalize().map_err(|_| Error::Storage)? != self.staging {
+            return Err(Error::Storage);
+        }
+        check_tree(&self.staging, manifest)?;
+        let mut request = self.request.clone();
+        request["history"] = json!([
+            history["uploaded"],
+            history["elapsed"],
+            history["file_id"],
+            history["staging_id"]
+        ]);
+        pending.worker.call(request, &[], None)?;
+        Ok(pending.worker)
+    }
+}
+
 struct Active {
     // Drop the worker before releasing the storage claim, even on early return.
     worker: RefCell<Worker>,
@@ -727,13 +810,15 @@ struct Active {
     can_upload: bool,
     can_seed: bool,
     checked: bool,
-    published: bool,
+    published: Option<PathBuf>,
+    restart: Option<Restart>,
+    suspended: Option<Value>,
     running: bool,
 }
 
 impl Active {
     fn paused(&self) -> Result<()> {
-        if self.running || self.published || self.lock.is_none() {
+        if self.running || self.published.is_some() || self.lock.is_none() {
             Err(Error::Blocked)
         } else {
             Ok(())
@@ -769,14 +854,20 @@ impl Session for Active {
         if self.lock.is_none() {
             return Err(Error::Blocked);
         }
-        if self.published {
-            let report = self
-                .worker
-                .borrow_mut()
-                .call(json!({"op":"seed_sample"}), &[], None)?;
+        if self.published.is_some() {
+            let report = match &self.suspended {
+                Some(saved) => saved.clone(),
+                None => self
+                    .worker
+                    .borrow_mut()
+                    .call(json!({"op":"seed_sample"}), &[], None)?,
+            };
             let state = match report["state"].as_str() {
                 Some("seeding") => State::Seeding,
                 Some("changed") => State::SeedStopped(Stop::Changed),
+                Some("manual") if self.suspended.is_some() && self.restart.is_some() => {
+                    State::Paused
+                }
                 Some("manual") => State::SeedStopped(Stop::Manual),
                 Some("ratio") => State::SeedStopped(Stop::Ratio),
                 Some("time") => State::SeedStopped(Stop::Time),
@@ -786,7 +877,7 @@ impl Session for Active {
                 state,
                 verified_selected: self.total,
                 uploaded: report["uploaded"].as_u64().ok_or(Error::Unconfirmed)?,
-                seed_seconds: report["seconds"].as_u64().ok_or(Error::Unconfirmed)?,
+                seed_seconds: report["elapsed"].as_u64().ok_or(Error::Unconfirmed)? / 1_000_000_000,
                 peers: parse(report["peers"].clone(), serde_json::from_value)?,
             });
         }
@@ -820,8 +911,19 @@ impl Session for Active {
         if self.lock.is_none() {
             return Err(Error::Blocked);
         }
-        if self.published {
-            return self.stop_seed();
+        if self.published.is_some() {
+            if self.suspended.is_none() {
+                let worker = self.worker.get_mut();
+                worker.call(json!({"op":"stop_seed"}), &[], None)?;
+                if self.restart.is_some() {
+                    let report = worker.call(json!({"op":"seed_sample"}), &[], None)?;
+                    if report["state"] == "manual" && report["peers"] == 0 {
+                        worker.stop()?;
+                        self.suspended = Some(report);
+                    }
+                }
+            }
+            return Ok(());
         }
         if self.running {
             self.worker
@@ -851,7 +953,18 @@ impl Session for Active {
     }
 
     fn seed_read_only(&mut self, published_root: &Path) -> Result<()> {
-        self.paused()?;
+        if let Some(history) = &self.suspended {
+            if self.lock.is_none() || self.published.as_deref() != Some(published_root) {
+                return Err(Error::Blocked);
+            }
+            let restart = self.restart.as_mut().ok_or(Error::Blocked)?;
+            let worker = restart.reopen(&self.manifest, history)?;
+            *self.worker.get_mut() = worker;
+            // Consume permission before the first command that can contact a peer.
+            self.suspended = None;
+        } else {
+            self.paused()?;
+        }
         if !self.can_seed {
             return Err(Error::Unsupported);
         }
@@ -861,24 +974,30 @@ impl Session for Active {
         self.worker
             .get_mut()
             .call(json!({"op":"seed","published":published_root}), &[], None)?;
-        self.published = true;
+        self.published = Some(published_root.to_owned());
         Ok(())
     }
 
     fn stop_seed(&mut self) -> Result<()> {
-        if self.lock.is_none() || !self.published {
+        if self.lock.is_none() || self.published.is_none() {
             return Err(Error::Blocked);
         }
-        self.worker
-            .get_mut()
-            .call(json!({"op":"stop_seed"}), &[], None)?;
+        self.restart = None;
+        if self.suspended.is_none() {
+            self.worker
+                .get_mut()
+                .call(json!({"op":"stop_seed"}), &[], None)?;
+        }
         Ok(())
     }
 
     fn shutdown(&mut self) -> Result<()> {
         if self.lock.is_some() {
-            self.pause()?;
-            self.worker.get_mut().stop()?;
+            if self.suspended.is_none() {
+                self.restart = None;
+                self.pause()?;
+                self.worker.get_mut().stop()?;
+            }
             self.lock.take();
             self.active.set(false);
         }

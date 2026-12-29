@@ -119,12 +119,21 @@ def serve(admitted):
               all(type(n) is int and n >= 0 for n in limits) and rate is not None and
               source.total <= 4 << 20 and len(layout.files[0].path) == 1,
               "seed limits")
-    uploading = rate is not None
+    history = msg.get("history")
+    if limits is not None:
+        meta = root.stat()
+        staging_id = sha256(repr((meta.st_dev, meta.st_ino)).encode("ascii")).hexdigest()
+    if history is not None:
+        check(limits is not None and type(history) is list and len(history) == 4 and history[3] == staging_id and
+              all(type(n) is int and 0 <= n < 1 << 64 for n in history[:2]) and
+              type(history[2]) is str and len(history[2]) == 64, "seed history")
+        source.uploaded = history[0]
+    uploading = rate is not None and history is None
     last = (source.total-1)//layout.piece
-    if uploading:
+    if rate is not None:
         check(type(rate) is int and 16384 <= rate <= 1048576 and not layout.private and
               type(route) is int and transport == "tcp" and len(layout.files) == 1 and
-              last >= 2 and not root.joinpath(*layout.files[0].path).exists(), "upload grant")
+              last >= 2 and (history is not None or not root.joinpath(*layout.files[0].path).exists()), "upload grant")
     host = source.targets[0][1] if source.targets else V4
     check(all(t[1] == host for t in source.targets), "mixed address families")
     session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
@@ -195,15 +204,31 @@ def serve(admitted):
     seed = None
     checked = False
     try:
+        if history is not None:
+            # Reopen the private staging data offline. No endpoint or resume blob
+            # is passed to the native handle. A mismatch cannot start a download.
+            identity, wanted = admitted.identity, [0]
+            recheck(root, layout, cancelled)
+            apply_selection()
+            handle.resume()
+            deadline = time.monotonic()+8
+            while not handle.status().is_seeding:
+                check(not handle.status().errc.value() and time.monotonic() < deadline,
+                      "offline restart")
+                time.sleep(.02)
+            pause_and_flush(lt, session, handle)
+            checked = True
         reply()
         while True:
             msg = receive()
             op = msg["op"]
             if op == "shutdown":
                 break
+            if history is not None:
+                check(op in ("seed", "seed_sample", "stop_seed"), "resume only")
             if seed is not None:
                 if op == "seed_sample":
-                    reply(**seed.counters())
+                    reply(staging_id=staging_id, **seed.counters())
                     continue
                 check(op == "stop_seed", "terminal seed")
                 seed.close()
@@ -213,7 +238,7 @@ def serve(admitted):
                 published = Path(msg["published"])
                 check(published.is_absolute() and ".." not in published.parts and
                       not root.samefile(published), "published root")
-                seed = Seed(lt, session, handle, layout, source, published, rate, limits)
+                seed = Seed(lt, session, handle, layout, source, published, rate, limits, history)
             elif op == "run":
                 checked = False
                 check(not running, "already running")

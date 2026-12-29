@@ -92,6 +92,7 @@ impl Discovery {
     }
 }
 
+#[derive(Clone)]
 pub struct Limits {
     pub metadata_bytes: usize,
     pub files: usize,
