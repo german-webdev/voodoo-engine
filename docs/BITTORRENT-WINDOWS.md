@@ -14,7 +14,7 @@ The lab owns each fresh staging tree exclusively. The Rust owner creates a delet
 
 Start in a trusted checkout on Windows x64 with the locked dependency cache and Rust 1.94.1 MSVC. Use a fresh destination for the kit. Obtain the [CPython 3.13.11 x64 embedded archive](https://www.python.org/ftp/python/3.13.11/python-3.13.11-embed-amd64.zip), the [CPython 3.13 Windows x64 wheel](https://pypi.org/project/libtorrent/2.1.3/#files) and an authorized local directory containing the Microsoft x64 C++ runtime version 14.52.37025.0 (MSVCP140, VCRUNTIME140 and VCRUNTIME140_1). The [assembler](../tools/bt-windows-kit.py) checks their SHA-256 digests before extraction. It adds the lab directory to the embedded interpreter search path. The Python supervisor and worker also check the [native extension digest](BITTORRENT-STRICT.md). No system installation, package uploads or release assets.
 
-Set `$pythonZip`, `$runtimeDir` and `$wheel` to those inputs. Keep the host paths out of reports.
+Set `$pythonZip`, `$runtimeDir` and `$wheel` to those inputs. For a separate [source build](BITTORRENT-MSVC.md) pass its exact pinned extension instead of the wheel and choose a new kit filename. Keep the two results separate. Keep the host paths out of reports.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'  # Check rustc -V first.
@@ -53,7 +53,7 @@ After BT-02 require all 28 [discovery and transport trials](BITTORRENT-RUST.md#d
 
 Then require all 12 [transfer policy trials](BITTORRENT-RUST.md#transfer-policy). A private peer can receive a Windows reset when the owner retires the handle. Accept that termination only at a complete frame boundary after validating the extension handshake. Payload trials still require a served block before accepting a reset.
 
-Require all 15 [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding) after the policy matrix. Require two worker starts and exits for the five restart cases and one for the other cases. Keep the synthetic published result separate from the native staging grant. Require complete frames, the same approved destinations and zero modification or repair of a replaced result.
+Require all 16 [read-only trials](BITTORRENT-RUST.md#explicit-read-only-seeding) after the policy matrix. Require two worker starts and exits for the five restart cases and one for the other cases. Keep the synthetic published result separate from the native staging grant. Require complete frames, the same approved destinations and zero modification or repair of a replaced result.
 
 ## Observations
 

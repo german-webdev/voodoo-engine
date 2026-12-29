@@ -60,6 +60,15 @@ class Corpus(unittest.TestCase):
             self.assertEqual(stopped.elapsed(), 5)
             source.start.assert_not_called()
 
+    def test_windows_module_identity(self):
+        from bt_worker import windows_pin
+        self.assertIsNone(windows_pin("other.pyd"))
+        self.assertIsNone(windows_pin("../libtorrent.pyd"))
+        self.assertEqual(windows_pin("__init__.cp313-win_amd64.pyd"),
+                         "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7")
+        self.assertEqual(windows_pin("libtorrent.pyd"),
+                         "736d410b74b5c875fff18c775df1bb34219df6455be41b8e52fe61e6f78ca742")
+
     def test_worker_count(self):
         from bt_network import audit
         trace = ['execve("/test", [], []) = 0', "+++ exited with 0 +++"]

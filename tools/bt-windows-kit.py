@@ -34,10 +34,15 @@ def package(executable, interpreter, runtime, wheel, destination):
         "vcruntime140_1.dll": "6355ae86da8aa1ae02abd22dec90ef1cf84157eb208312380674dfe056912a47",
     }.items():
         files["runtime/" + name] = pinned(Path(runtime) / name, digest)
-    with ZipFile(BytesIO(pinned(wheel,
-            "1c281deb5049370c7d5f0e0c09ebaa736644db8be003878bb2f1314ef3b33e37"))) as archive:
-        name = "libtorrent/__init__.cp313-win_amd64.pyd"
-        files["wheel/" + name] = archive.read(name)
+    if Path(wheel).suffix == ".pyd":
+        files["wheel/libtorrent/libtorrent.pyd"] = pinned(
+            wheel, "736d410b74b5c875fff18c775df1bb34219df6455be41b8e52fe61e6f78ca742")
+        print("Source-built Windows binding")
+    else:
+        with ZipFile(BytesIO(pinned(wheel,
+                "1c281deb5049370c7d5f0e0c09ebaa736644db8be003878bb2f1314ef3b33e37"))) as archive:
+            name = "libtorrent/__init__.cp313-win_amd64.pyd"
+            files["wheel/" + name] = archive.read(name)
     with ZipFile(destination, "x") as archive:
         for name, value in sorted(files.items()):
             archive.writestr(ZipInfo(name), value, compress_type=ZIP_DEFLATED, compresslevel=2)

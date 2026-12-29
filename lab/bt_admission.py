@@ -280,9 +280,10 @@ if __name__ == "__main__":
     pins = {(3, 10): WHEEL_MODULE,
             (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
     if windows:
-        pins = {(3, 13): "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7"}
+        from bt_worker import windows_pin
+        pins = {(3, 13): windows_pin(module.name)}
     require(sha256(module.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]),
-            "unrecognized wheel")
+            "unrecognized module")
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("bt_adapter.py")), str(module),
            pins[sys.version_info[:2]]]
     if len(sys.argv) >= 3:

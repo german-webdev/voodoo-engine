@@ -62,9 +62,15 @@ def open_handle(lt, admitted, root, transport="tcp", host="127.0.0.1"):
         max_retry_port_bind=0, listen_system_port_fallback=False, outgoing_interfaces=host,
         enable_incoming_tcp=False, enable_outgoing_tcp=transport != "utp",
         enable_outgoing_utp=transport != "tcp", enable_incoming_utp=False,
-        ignore_limits_on_local_network=False, unchoke_slots_limit=0, out_enc_policy=2, allow_multiple_connections_per_ip=True,
+        unchoke_slots_limit=0, out_enc_policy=2, allow_multiple_connections_per_ip=True,
         min_reconnect_time=1, alert_mask=lt.alert.category_t.all_categories,
     ))
+    # Include loopback peers in the global limits without the local exemption.
+    classes = lt.ip_filter()
+    mask = 1 << int(lt.session.global_peer_class_id)
+    classes.add_rule("0.0.0.0", "255.255.255.255", mask)
+    classes.add_rule("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", mask)
+    session.set_peer_class_filter(classes)
     handle = session.add_torrent(params)
     return session, handle, indices, count
 
