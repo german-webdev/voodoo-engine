@@ -49,6 +49,12 @@ def admit():
     return admitted
 
 
+def linux312_pin(name):
+    return {"__init__.cpython-312-x86_64-linux-gnu.so":
+            "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5",
+            "libtorrent.so": "ead69db4cdadd4d963e6c70875c7111655e91233ba59b0d2bccb697dd4b6d66e"}.get(name)
+
+
 def windows_pin(name):
     return {"__init__.cp313-win_amd64.pyd": "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7",
             "libtorrent.pyd": "41af8a1b7ae612d1ba04fd3ac8be57371e9f68e996d9991a41792e235ee10faf"}.get(name)
@@ -56,9 +62,9 @@ def windows_pin(name):
 
 def binding(module=None):
     guard()
-    pins = {(3, 10): "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87",
-            (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
     path = Path(module if module is not None else sys.argv[1])
+    pins = {(3, 10): "cc51236bc27249a9dd1b6fd681c52495b87b7d63425a1749d230e9e023f86d87",
+            (3, 12): linux312_pin(path.name)}
     if sys.platform == "win32":
         pins = {(3, 13): windows_pin(path.name)}
     check(sha256(path.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]), "module")
