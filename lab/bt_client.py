@@ -1,5 +1,6 @@
 """Reference client for the isolated lab. No arbitrary endpoints or public bootstrap."""
 import errno
+import socket
 from hashlib import sha1, sha256
 from pathlib import Path
 import sys
@@ -109,14 +110,20 @@ def publish(output, name, paths, files):
 def blocked():
     # Documentation prefix, only inside the new loopback namespace.
     for udp in (False, True):
-        with local(udp) as sock:
+        # A forced loopback source can fail address validation before routing
+        # on Windows. Let Winsock choose the source in the NIC-free guest.
+        kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
+        with (socket.socket(socket.AF_INET, kind) if sys.platform == "win32" else local(udp)) as sock:
+            sock.settimeout(5)
             try:
                 if udp:
                     sock.sendto(b"control", ("192.0.2.1", 19100))
                 else:
                     sock.connect(("192.0.2.1", 19200))
             except OSError as exc:
-                require(exc.errno == errno.ENETUNREACH, "unexpected route result")
+                code = exc.winerror if sys.platform == "win32" else exc.errno
+                require(code == (10051 if sys.platform == "win32" else errno.ENETUNREACH),
+                        "unexpected route result")
             else:
                 raise ValueError("unblocked control")
 

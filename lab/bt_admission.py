@@ -24,6 +24,31 @@ def check_subset(meta, files, requested, restart):
     require(requested <= allowed and (restart or requested == allowed), "subset pieces")
 
 
+def frames(sock, events):
+    # Read coalesced frames in a single call. A Windows peer can reset an
+    # idle stream immediately on pause, discarding unread receive buffers.
+    start = len(events)
+    pending = bytearray()
+    while True:
+        try:
+            chunk = sock.recv(65540)
+        except ConnectionResetError:
+            if pending or sys.platform != "win32" or "block" not in events[start:]:
+                raise
+            return
+        if not chunk:
+            require(not pending, "truncated frame")
+            return
+        pending.extend(chunk)
+        while len(pending) >= 4:
+            size, = unpack("!I", pending[:4])
+            require(size <= 65536, "wire frame")
+            if len(pending) < size+4:
+                break
+            yield bytes(pending[4:size+4])
+            del pending[:size+4]
+
+
 def seed(listener, done, top, files, events, wd, fault, requested):
     meta = top[b"info"]
     info = bencode(meta)
@@ -55,10 +80,7 @@ def seed(listener, done, top, files, events, wd, fault, requested):
             send(sock, b"\x14\0" + bencode({b"m": {b"ut_metadata": 3}, b"metadata_size": len(info)}))
             send(sock, b"\1")
             channel = None
-            while sock.recv(1, socket.MSG_PEEK):
-                size, = unpack("!I", take(sock, 4))
-                require(size <= 65536, "wire frame")
-                msg = take(sock, size)
+            for msg in frames(sock, events):
                 if msg.startswith(b"\x14\0"):
                     channel = decode(msg[2:])[b"m"][b"ut_metadata"]
                 elif msg.startswith(b"\x14\3"):
@@ -228,9 +250,13 @@ def suite(root, command):
 if __name__ == "__main__":
     guard()
     wheel = Path(sys.argv[1]).resolve()
-    module, = (wheel / "libtorrent").glob("*.so")
+    windows = sys.platform == "win32"
+    require(not windows or len(sys.argv) == 3, "Windows requires Rust owner")
+    module, = (wheel / "libtorrent").glob("*.pyd" if windows else "*.so")
     pins = {(3, 10): WHEEL_MODULE,
             (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
+    if windows:
+        pins = {(3, 13): "685dd66d501205b33e6aa70006e49ef8582e572ff0fec9fdf578216958d98ad7"}
     require(sha256(module.read_bytes()).hexdigest() == pins.get(sys.version_info[:2]),
             "unrecognized wheel")
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("bt_adapter.py")), str(module),

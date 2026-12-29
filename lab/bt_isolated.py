@@ -1,4 +1,4 @@
-"""Run inside a fresh Linux network namespace. Trace each reference client separately."""
+"""Run in a fresh Linux network namespace or a disconnected Windows guest. Trace each reference client separately."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from hashlib import sha1, sha256
@@ -26,6 +26,9 @@ DESTINATIONS = {
 
 
 def guard():
+    if sys.platform == "win32":
+        from bt_windows import guard as windows_guard
+        return windows_guard()
     current = os.readlink("/proc/self/ns/net")
     require(current != os.environ["VE_PARENT_NET"],
             "separate network namespace required")
@@ -157,13 +160,20 @@ def run(root, scenario):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(*job) for job in jobs]
-            subprocess.run(["strace", "-f", "-yy", "-qq", "-s", "0", "-o", str(trace),
-                            "-e", "trace=connect,sendto,sendmsg,sendmmsg,close,close_range,dup2,dup3",
-                            sys.executable, "-B", str(Path(__file__).with_name("bt_client.py")),
-                            scenario, str(root), str(output)], cwd=profile, timeout=20, check=True)
+            command = [sys.executable, "-B", str(Path(__file__).with_name("bt_client.py")),
+                       scenario, str(root), str(output)]
+            if sys.platform == "win32":
+                import bt_windows
+                with bt_windows.trace(allowed, negative) as client:
+                    bt_windows.run(command, profile, client, 20)
+            else:
+                subprocess.run(["strace", "-f", "-yy", "-qq", "-s", "0", "-o", str(trace),
+                                "-e", "trace=connect,sendto,sendmsg,sendmmsg,close,close_range,dup2,dup3",
+                                *command], cwd=profile, timeout=20, check=True)
             for future in futures:
                 future.result()
-        observe(trace, allowed)
+        if sys.platform != "win32":
+            observe(trace, allowed)
         if not negative:
             require(expected(profile, name) == files, "result bytes")
             require({p.relative_to(output).as_posix() for p in output.rglob("*")} ==
