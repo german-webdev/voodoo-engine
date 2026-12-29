@@ -21,12 +21,13 @@ $env:RUSTUP_TOOLCHAIN = 'stable'  # Check rustc -V first.
 $env:CARGO_TARGET_DIR = Join-Path $PWD 'target/windows-trial'
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/user --remap-path-prefix=$PWD=/src -Cstrip=symbols"
 cargo rustc --frozen -p ve-lab --example bt_trial -- -Cdebuginfo=0 -Clink-arg=/Brepro "-Clink-arg=/DEBUG:NONE"
+cargo rustc --frozen -p ve-lab --example bt_inspect -- -Cdebuginfo=0 -Clink-arg=/Brepro "-Clink-arg=/DEBUG:NONE"
 $owner = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/bt_trial.exe'
 $kit = Join-Path $env:CARGO_TARGET_DIR 'lab.zip'
 python -B tools/bt-windows-kit.py $owner $pythonZip $runtimeDir $wheel $kit
 ```
 
-Record the printed owner and kit digests. Use the printed kit hash as `$digest`. Choose the disconnected VM's GUID as `$vmId` and provide its guest-only credential through a secure prompt or a local credential store. Start a separate run for each desktop.
+Keep both executables in the same directory. The assembler takes the inspector from beside the owner. Record the printed owner and kit digests. Use the printed kit hash as `$digest`. Choose the disconnected VM's GUID as `$vmId` and provide its guest-only credential through a secure prompt or a local credential store. Start a separate run for each desktop.
 
 ```powershell
 ./tools/bt-windows.ps1 -VMId $vmId -Credential $credential -Kit $kit -SHA256 $digest
@@ -44,6 +45,8 @@ A reset on pause can discard queued bytes in Winsock. The fixed seed now buffers
 
 Require the exact control sets, 40 initial transfers, 20 restarts and 17 refusals. Each accepted transfer requires the independent wire transcript and exact bytes. A process failure, timeout, lost event, unobserved destination or missing worker exit invalidates the run. The reference tracker, uTP and DHT controls say nothing about candidate support for those transports. The candidate uses only the explicit TCP seed.
 
+After the transfers the supervisor requires both [BT-01 source batches](BITTORRENT-RUST.md#source-inspection). The supervisor alone uses the loopback HTTPS fixture. For each batch require the inspector and 37 workers to exit successfully with no observed network destinations. On timeout discard the run and check for surviving workers before reusing the guest. Terminating a direct child does not establish process tree teardown.
+
 ## Observations
 
 The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Windows 11 Enterprise Evaluation 26H2 build 26300.9457. Both used four virtual processors with 6 GiB and 8 GiB respectively and no network adapter. Retain the following failures when evaluating later attempts.
@@ -51,6 +54,6 @@ The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Window
 - Windows 10 rejected repeated logman provider options. Use one provider list. AFD creation completions lacked a protocol. Read it from the entry event instead.
 - The standalone owner first failed to load VCRUNTIME140. Placing it beside the interpreter resolved that failure. Loading libtorrent succeeded, but preparing a session then crashed in MSVCP140 with the 14.29.30157.0 DLL and the embedded interpreter's 14.42 runtime. The trial now pins a matching runtime set. This observation does not isolate a particular upstream defect.
 - Both desktops initially lost the seed on a reset after the subset. A peek followed by a read also failed on Windows 11. Separate header and body reads still failed on a 256 MiB transfer on Windows 10 and a hybrid magnet on Windows 11. The buffered reader tests cover coalescing, partial reads, truncation and reset timing.
-- The default MSVC build differed across output directories. With the linker flags above the two owner builds had the same SHA-256, `7b7e6422902267408245e0530ed6ceac18aaa9298e0c16a66a91b47b14a309c8`. This is a local repeatability check. Neither the prebuilt libtorrent wheel nor the Microsoft runtime was rebuilt. The complete native build flags, transitive provenance and redistribution clearance remain open.
+- The default MSVC build differed across output directories. At 5a5f30a the two owner builds with the linker flags above had the same SHA-256, `7b7e6422902267408245e0530ed6ceac18aaa9298e0c16a66a91b47b14a309c8`. This is a local repeatability check. Neither the prebuilt libtorrent wheel nor the Microsoft runtime was rebuilt. The complete native build flags, transitive provenance and redistribution clearance remain open.
 
-Record per-revision live results on [#31](https://github.com/german-webdev/voodoo-engine/issues/31). These trials supply no BT-01 through BT-10 or PERF-07 score.
+Record per-revision live results on [#31](https://github.com/german-webdev/voodoo-engine/issues/31). The [28feb8b results](https://github.com/german-webdev/voodoo-engine/pull/35#issuecomment-8176507250) cover BT-11 only. Keep the new source checks separate from the transfer counts.

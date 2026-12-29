@@ -53,8 +53,11 @@ try {
         Invoke-TrialPython 'observer' 'lab/test_bt.py'
         Invoke-TrialPython 'strict' 'lab/test_bt_strict.py'
         $env:VE_BT_GUEST = 'isolated'
-        Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe'
+        Invoke-TrialPython 'admission' 'lab/bt_admission.py wheel runtime/bt_trial.exe runtime/bt_inspect.exe'
         $report = Get-Content -LiteralPath .\admission.out
+        if (@($report -match '^verified 40 cases 37 offline workers$').Count -ne 2) {
+            throw 'Incomplete source trial'
+        }
         if (@($report -match ' observed \d+ destinations$').Count -ne 4 -or
             @($report -match 'complete \d+ blocks').Count -ne 40 -or
             @($report -match '^repeat \d complete \d+ blocks').Count -ne 10 -or
@@ -62,6 +65,7 @@ try {
             @($report -match ' refused$').Count -ne 17) { throw 'Incomplete trial' }
     }
     Assert-DisconnectedGuest
+    'BT-01 lab passed 40 local and 40 HTTPS inputs'
     'BT-11 lab 4 controls, 40 initial transfers, 20 restarts, 17 refusals'
 } finally {
     Remove-PSSession -Session $session

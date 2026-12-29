@@ -7,7 +7,7 @@ grep -qx 'VERSION_ID="24.04"' /etc/os-release
 test "$(uname -m)" = x86_64
 if grep -qi microsoft /proc/sys/kernel/osrelease; then exit 1; fi
 /usr/bin/python3 -I -c 'import sys; assert sys.version_info[:2] == (3, 12)'
-cargo build --frozen -p ve-lab --example bt_trial
+cargo build --frozen -p ve-lab --example bt_trial --example bt_inspect
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 test "$(findmnt -no FSTYPE -T "$work")" = ext4
@@ -29,7 +29,7 @@ if ! sudo -- /usr/bin/unshare --net /bin/sh -ec '
     exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
         --bounding-set=-all /usr/bin/env -i PATH="/usr/bin:/bin:$3/observer/usr/bin" \
         HOME="$3" TMPDIR="$3" VE_PARENT_NET="$4" /usr/bin/python3 -B lab/bt_admission.py \
-        "$3/wheel" target/debug/examples/bt_trial
+        "$3/wheel" target/debug/examples/bt_trial target/debug/examples/bt_inspect
 ' bt-trial "$(id -u)" "$(id -g)" "$work" "$(readlink /proc/self/ns/net)" >"$work/results" 2>"$work/diagnostics"; then
     echo "Live BT trial failed"
     grep -E '^BT failure (admit|prepare|run|sample|pause|recheck|shutdown)$' "$work/diagnostics" || true
@@ -46,4 +46,6 @@ test "$(grep -c 'complete .* blocks' "$work/results")" = 40
 test "$(grep -c '^repeat [0-9] complete .* blocks' "$work/results")" = 10
 test "$(grep -c '^restart .* blocks' "$work/results")" = 20
 test "$(grep -c ' refused$' "$work/results")" = 17
+test "$(grep -c '^verified 40 cases 37 offline workers$' "$work/results")" = 2
+echo "BT-01 lab passed 40 local and 40 HTTPS inputs"
 echo "BT-11 lab: 4 isolation controls, 40 initial transfers, 20 restarts, 17 refusals"

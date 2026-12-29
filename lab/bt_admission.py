@@ -251,7 +251,8 @@ if __name__ == "__main__":
     guard()
     wheel = Path(sys.argv[1]).resolve()
     windows = sys.platform == "win32"
-    require(not windows or len(sys.argv) == 3, "Windows requires Rust owner")
+    require(len(sys.argv) in (3, 4) or (not windows and len(sys.argv) == 2),
+            "expected wheel, Rust owner and optional source inspector")
     module, = (wheel / "libtorrent").glob("*.pyd" if windows else "*.so")
     pins = {(3, 10): WHEEL_MODULE,
             (3, 12): "444a6fe94c784d019efbdb7b3e84f6522231f6585777073ab2a801b2267e7db5"}
@@ -261,7 +262,7 @@ if __name__ == "__main__":
             "unrecognized wheel")
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("bt_adapter.py")), str(module),
            pins[sys.version_info[:2]]]
-    if len(sys.argv) == 3:
+    if len(sys.argv) >= 3:
         cmd = [str(Path(sys.argv[2]).resolve()), sys.executable,
                str(Path(__file__).with_name("bt_worker.py")), str(module)]
         print("Rust owner with pinned libtorrent", flush=True)
@@ -273,7 +274,7 @@ if __name__ == "__main__":
         for scenario in DESTINATIONS:
             run(inputs, scenario)
         suite(inputs, cmd)
-        if len(sys.argv) == 3:
+        if len(sys.argv) >= 3:
             # Exercise the transition around the intermittent mainline failure.
             # Every attempt must pass, including the first one.
             files = expected(inputs, "ve-edge")
@@ -284,3 +285,6 @@ if __name__ == "__main__":
                 source = torrent.with_suffix(".magnet") if magnet else torrent
                 print("repeat", i, end=" ", flush=True)
                 trial(cmd, source.read_bytes(), top, files, "recover" if magnet else "", restart=True)
+    if len(sys.argv) == 4:
+        from bt_sources import suite as sources
+        sources(Path(sys.argv[3]).resolve())
