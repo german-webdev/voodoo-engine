@@ -150,7 +150,7 @@ class Outage:
     def dispatched(self, now):
         # A queued candidate is not a connection. Anchor subsequent delays
         # to the observed outgoing attempt, including a failed handshake.
-        if self.absent is not None and self.attempt:
+        if self.absent is not None:
             self.retry = max(self.retry, now + self.delay())
 
     def probe(self, now):

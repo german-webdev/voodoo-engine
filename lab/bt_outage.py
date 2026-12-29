@@ -47,7 +47,9 @@ class Witness(Listener):
             elif self.timer is not None and (self.wd/"paused").exists():
                 # This timestamp never crosses the supervisor boundary.
                 elapsed = monotonic()-self.timer["ready"]
-                require(0 <= elapsed < 5, "unexpected retry after release")
+                # The final stopped announce follows the transfer and disk recheck.
+                require(elapsed >= 0 and (self.port in self.timer or elapsed < 5),
+                        "unexpected retry after release")
                 self.timer.setdefault(self.port, elapsed)
                 role = 2
             elif (self.wd/"resume").exists():

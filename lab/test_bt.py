@@ -36,6 +36,38 @@ class Corpus(unittest.TestCase):
                 peer_list({b"peers": peer}, V4)
         self.assertEqual(peer_list({b"peers6": bytes(15)+b"\x01\x4b\x03"}, V6), [(V6, 19203)])
 
+    def test_timer_bounds_first_contact_per_port(self):
+        from bt_outage import Witness, HOST
+        timer = {"ready": 120}
+        roles = [(set(), set()) for _ in range(3)]
+        events = [(port, event, 0) for port in (19082, 19083)
+                  for event in (b"started", b"stopped")]
+        with tempfile.TemporaryDirectory() as work, patch("bt_outage.bind") as bind, \
+                patch("bt_outage.monotonic") as clock:
+            wd = Path(work)
+            (wd/"paused").touch()
+            tracker = Witness(None, 19082, wd, roles, 0, events, timer)
+            peer = Witness(None, 19203, wd, roles, 0, events, timer)
+            bind.return_value.accept.return_value = (Mock(), (HOST, 41001))
+            for t in (119, 125):
+                clock.return_value = t
+                with self.assertRaisesRegex(ValueError, "unexpected retry"):
+                    tracker.accept()
+            clock.return_value = 121
+            tracker.accept()
+            events.append((19082, b"started", 0))
+            clock.return_value = 126
+            with self.assertRaisesRegex(ValueError, "unexpected retry"):
+                peer.accept()
+            clock.return_value = 122
+            peer.accept()
+            clock.return_value = 140
+            tracker.accept()
+            self.assertEqual(timer, {"ready": 120, 19082: 1, 19203: 2})
+            clock.return_value = 119
+            with self.assertRaisesRegex(ValueError, "unexpected retry"):
+                tracker.accept()
+
     def test_scratch_write_limits(self):
         import errno
         from bt_outage import fill
@@ -112,6 +144,16 @@ class Corpus(unittest.TestCase):
         self.assertEqual(clock.sample(37, False, 1, 16, 0), "none")
         self.assertEqual(clock.sample(38, False, 0, 16, 0), "none")
         self.assertTrue(clock.probe(40))
+
+    def test_initial_dispatch_starts_first_retry_delay(self):
+        from bt_worker import Outage
+        clock = Outage()
+        clock.sample(0, False, 0, 0, 0)
+        clock.dispatched(1.5)
+        self.assertFalse(clock.probe(2))
+        self.assertFalse(clock.probe(3.49))
+        self.assertTrue(clock.probe(3.5))
+        self.assertEqual(clock.sample(30, False, 0, 0, 0), "connect_failed")
 
     def test_delayed_probe_cannot_shorten_backoff(self):
         from bt_worker import Outage
