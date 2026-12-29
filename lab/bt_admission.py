@@ -66,6 +66,9 @@ def seed(listener, done, top, files, events, wd, fault, requested):
         data = b"".join(files.values())
     count = (len(data)+P-1)//P
     bits = ((1 << count)-1) << (-count % 8)
+    if fault == "corrupt-peer":
+        require(count == 2, "corruption fixture")
+        bits = 0x80
     while not done.done():
         try:
             sock, _ = listener.accept()
