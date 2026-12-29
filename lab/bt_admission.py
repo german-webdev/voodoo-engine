@@ -126,6 +126,12 @@ def trial(command, raw, top, files, fault="", restart=False):
             if again:
                 (wd / "selected").unlink()
                 (wd / "expanded").unlink()
+                # The host restores only the known payload tree. Keep any native
+                # part file in the retired private grant until the trial exits.
+                retired = wd / "retired"
+                output.rename(retired)
+                output.mkdir()
+                (retired / "ve-edge").rename(output / "ve-edge")
                 with (output / "ve-edge/tail").open("r+b") as f:
                     f.truncate(P)
             requested = set()
@@ -229,6 +235,10 @@ if __name__ == "__main__":
             "unrecognized wheel")
     cmd = [sys.executable, "-B", str(Path(__file__).with_name("bt_adapter.py")), str(module),
            pins[sys.version_info[:2]]]
+    if len(sys.argv) == 3:
+        cmd = [str(Path(sys.argv[2]).resolve()), sys.executable,
+               str(Path(__file__).with_name("bt_worker.py")), str(module)]
+        print("Rust owner with pinned libtorrent", flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         inputs = Path(tmp) / "inputs"
         build(inputs, full=True)

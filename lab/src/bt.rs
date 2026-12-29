@@ -46,6 +46,8 @@ pub enum Privacy {
 pub enum Discovery {
     #[default]
     Silent,
+    /// A single, explicitly approved synthetic seed in the isolated lab.
+    LabSeed,
     Tracker(u32),
     Public {
         dht: bool,
@@ -58,7 +60,9 @@ impl Discovery {
     /// On late private metadata, drain public activity and report prior exposure.
     pub fn authorize(self, privacy: Privacy, trackers: u32) -> Result<Self, Error> {
         match self {
-            Self::Public { .. } if privacy == Privacy::Private => Err(Error::PrivateConflict),
+            Self::LabSeed | Self::Public { .. } if privacy == Privacy::Private => {
+                Err(Error::PrivateConflict)
+            }
             Self::Tracker(i) if i >= trackers => Err(Error::Blocked),
             _ => Ok(self),
         }
@@ -73,12 +77,14 @@ pub struct Limits {
     pub payload_bytes: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct File {
     pub id: u32,
     pub components: Vec<String>,
     pub bytes: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub id: [u8; 32],
     pub format: Format,

@@ -1,0 +1,213 @@
+//! Exercise the real control channel with no native module or network access.
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use ve_lab::{bt::*, rasterbar::Rasterbar};
+
+fn backend() -> Rasterbar {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    Rasterbar::new(
+        python.into(),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("bt_worker.py"),
+        PathBuf::from("no-binding"),
+    )
+}
+
+const RAW: &[u8] =
+    b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+
+fn limits() -> Limits {
+    Limits {
+        metadata_bytes: RAW.len(),
+        files: 1,
+        pieces: 1,
+        path_bytes: 1,
+        payload_bytes: 1,
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        discovery: Discovery::LabSeed,
+        transport: Transport::Tcp,
+        seed: Seed::Off,
+        upload_bytes_per_second: None,
+    }
+}
+
+#[test]
+fn offline_boundaries() {
+    let b = backend();
+    let m = b.inspect(RAW, &limits()).unwrap();
+    assert!(matches!(m.format, Format::V1));
+    assert_eq!(m.files[0].components, ["x"]);
+    assert_eq!(m.files[0].bytes, 1);
+    assert!(!m.private && m.trackers.is_empty());
+    assert_eq!(b.inspect(RAW, &limits()).unwrap().id, m.id);
+    for smaller in [
+        Limits {
+            metadata_bytes: RAW.len() - 1,
+            ..limits()
+        },
+        Limits {
+            files: 0,
+            ..limits()
+        },
+        Limits {
+            pieces: 0,
+            ..limits()
+        },
+        Limits {
+            path_bytes: 0,
+            ..limits()
+        },
+        Limits {
+            payload_bytes: 0,
+            ..limits()
+        },
+    ] {
+        assert!(matches!(b.inspect(RAW, &smaller), Err(Error::Invalid)));
+        assert!(b.admitted_digest().is_none());
+    }
+    assert!(matches!(
+        b.inspect(&RAW[1..], &limits()),
+        Err(Error::Invalid)
+    ));
+}
+
+#[test]
+fn explicit_consent_and_revocation() {
+    let mut b = backend();
+    let cancel = AtomicBool::new(true);
+    let caps = b.capabilities();
+    assert!(caps.selection && caps.recheck && !caps.read_only_seed && !caps.private_isolation);
+    assert!(matches!(
+        b.resolve("magnet:?", &limits(), Discovery::LabSeed, &cancel),
+        Err(Error::Cancelled)
+    ));
+    for d in [
+        Discovery::Silent,
+        Discovery::Tracker(0),
+        Discovery::Public {
+            dht: true,
+            pex: false,
+        },
+    ] {
+        b.inspect(RAW, &limits()).unwrap();
+        assert!(matches!(
+            b.resolve("magnet:?", &limits(), d, &cancel),
+            Err(Error::Blocked)
+        ));
+        assert!(b.admitted_digest().is_none());
+    }
+    assert_eq!(
+        Discovery::LabSeed.authorize(Privacy::Private, 2),
+        Err(Error::PrivateConflict)
+    );
+}
+
+#[test]
+fn reject_before_opening_a_grant() {
+    let mut b = backend();
+    let m = b.inspect(RAW, &limits()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("not-created");
+    let grant = || Grant {
+        task: 1,
+        epoch: 1,
+        staging_root: &missing,
+        resume: None,
+    };
+    let select = |files| Selection {
+        manifest: m.id,
+        files,
+    };
+    let mut changed = m.clone();
+    changed.files[0].components[0] = "changed".into();
+    assert!(matches!(
+        b.prepare(&changed, select(vec![0]), grant(), policy()),
+        Err(Error::Invalid)
+    ));
+    for ids in [vec![], vec![0, 0], vec![1]] {
+        assert!(matches!(
+            b.prepare(&m, select(ids), grant(), policy()),
+            Err(Error::Invalid)
+        ));
+    }
+    for p in [
+        Policy {
+            transport: Transport::Utp,
+            ..policy()
+        },
+        Policy {
+            transport: Transport::Mixed,
+            ..policy()
+        },
+        Policy {
+            seed: Seed::UntilStopped,
+            ..policy()
+        },
+        Policy {
+            upload_bytes_per_second: std::num::NonZeroU64::new(1),
+            ..policy()
+        },
+    ] {
+        assert!(matches!(
+            b.prepare(&m, select(vec![0]), grant(), p),
+            Err(Error::Unsupported)
+        ));
+    }
+    assert!(matches!(
+        b.prepare(
+            &m,
+            select(vec![0]),
+            grant(),
+            Policy {
+                discovery: Discovery::Silent,
+                ..policy()
+            }
+        ),
+        Err(Error::Blocked)
+    ));
+    assert!(!missing.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reject_untrusted_existing_entries() {
+    let mut b = backend();
+    let m = b.inspect(RAW, &limits()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("payload");
+    std::fs::create_dir(&root).unwrap();
+    let foreign = tmp.path().join("foreign");
+    std::fs::write(&foreign, b"z").unwrap();
+    let mut rejected = || {
+        assert!(matches!(
+            b.prepare(
+                &m,
+                Selection {
+                    manifest: m.id,
+                    files: vec![0]
+                },
+                Grant {
+                    task: 1,
+                    epoch: 1,
+                    staging_root: &root,
+                    resume: None
+                },
+                policy()
+            ),
+            Err(Error::Storage)
+        ));
+    };
+    let path = root.join("x");
+    std::fs::hard_link(&foreign, &path).unwrap();
+    rejected();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&foreign, &path).unwrap();
+    rejected();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"zz").unwrap();
+    rejected();
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"z");
+}

@@ -44,7 +44,7 @@ def select(identity, admitted, wanted, indices, count):
     return priorities
 
 
-def transfer(lt, admitted):
+def open_handle(lt, admitted, root):
     layout = admitted.layout
     params = lt.load_torrent_buffer(admitted.raw)
     indices, count = mapping(lt, params.ti, layout)
@@ -53,7 +53,7 @@ def transfer(lt, admitted):
                     f.override_web_seeds | f.default_dont_download | f.paused)
     params.trackers = []
     params.tracker_tiers = []
-    params.save_path = str(Path("payload").resolve())
+    params.save_path = str(root.resolve())
     session = lt.session(dict(
         enable_dht=False, enable_lsd=False, enable_upnp=False, enable_natpmp=False,
         listen_interfaces="", outgoing_interfaces="127.0.0.1",
@@ -62,6 +62,12 @@ def transfer(lt, admitted):
         min_reconnect_time=1, alert_mask=lt.alert.category_t.all_categories,
     ))
     handle = session.add_torrent(params)
+    return session, handle, indices, count
+
+
+def transfer(lt, admitted):
+    layout = admitted.layout
+    session, handle, indices, count = open_handle(lt, admitted, Path("payload"))
     deadline = time.monotonic() + (90 if len(indices) == 1 else 14)
     try:
         # Keep one handle, including during subset expansion. No resume blob.
