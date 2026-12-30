@@ -49,7 +49,7 @@ def sample(wd, done, times, count, verify):
                         except (FileNotFoundError, ProcessLookupError):
                             continue
                         except OSError:
-                            if sys.platform != "win32" or not exited(usage, pid):
+                            if not exited(usage, pid):
                                 raise
                             continue
                         rss += resident
@@ -71,6 +71,18 @@ def sample(wd, done, times, count, verify):
 
 
 def exited(usage, pid):
+    if sys.platform != "win32":
+        # Linux can revoke access to /proc/PID/fd while tearing down the
+        # process, even before its stat entry disappears. Fail on live denial.
+        for _ in range(10):
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            if state in ("X", "Z"):
+                return True
+            sleep(.005)
+        return False
     from process_usage import bind, checked, kernel, c, w
     status = w.DWORD()
     query = bind(kernel, "GetExitCodeProcess", w.BOOL, w.HANDLE, c.POINTER(w.DWORD))

@@ -18,6 +18,20 @@ from verify import bencode
 
 
 class Corpus(unittest.TestCase):
+    def test_perf_worker_exit(self):
+        from bt_perf_watch import exited
+        with patch("bt_perf_watch.sys.platform", "linux"), patch("bt_perf_watch.sleep"), \
+                patch("bt_perf_watch.Path.read_text") as read:
+            read.return_value = "123 (still running) R 1"
+            self.assertFalse(exited(None, 123))
+            read.side_effect = ["123 (exiting) S 1", "123 (exiting) Z 1"]
+            self.assertTrue(exited(None, 123))
+            read.side_effect = FileNotFoundError
+            self.assertTrue(exited(None, 123))
+            read.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                exited(None, 123)
+
     def test_perf_batches(self):
         from bt_perf import schedule, summarize
         runs = [entry for batch in ("base", "early", "late") for entry in schedule(batch)]
