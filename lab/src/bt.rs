@@ -238,7 +238,16 @@ pub trait Session {
     fn pause(&mut self) -> Result<(), Error>;
     /// None requires a full recheck. A blob never grants paths or peer access.
     fn checkpoint(&mut self) -> Result<Option<Resume>, Error>;
-    fn recheck(&mut self, cancel: &AtomicBool) -> Result<(), Error>;
+    fn recheck(&mut self, cancel: &AtomicBool) -> Result<(), Error> {
+        self.recheck_with_progress(cancel, &mut |_| {})
+    }
+    /// Read progress never grants verified credit. Cancellation drops the
+    /// scan and leaves the session paused for a full retry.
+    fn recheck_with_progress(
+        &mut self,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), Error>;
     fn seed_read_only(&mut self, published_root: &Path) -> Result<(), Error>;
     fn stop_seed(&mut self) -> Result<(), Error>;
     /// Retain the grant on failure. Only success permits owner teardown.

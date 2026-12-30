@@ -36,6 +36,13 @@ def push(stack, digest):
 
 
 def recheck(root, layout, cancelled):
+    for _ in scan(root, layout, cancelled):
+        pass
+
+
+def scan(root, layout, cancelled):
+    """Report bytes read, never verified credit. Only exhaustion proves the result."""
+    read = 0
     pieces = Pieces(layout)
     pads = dict(layout.padding)
     for i, file in enumerate(layout.files):
@@ -53,6 +60,9 @@ def recheck(root, layout, cancelled):
                 pieces.add(block)
                 if file.root:
                     push(stack, sha256(block).digest())
+                read += len(block)
+                if read // (1 << 20) != (read-len(block)) // (1 << 20):
+                    yield read
         if file.root:
             leaves = (file.size+BLOCK-1)//BLOCK
             for _ in range(leaves, 1 << (leaves-1).bit_length()):

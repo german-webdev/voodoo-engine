@@ -78,6 +78,10 @@ test "$(grep -c '^Read-only lab .* passed$' "$work/results")" = 16
 test "$(grep -c '^Consent lab 120 seconds passed$' "$work/results")" = 1
 for kind in v1 v2 hybrid; do
     if (( outage )); then
+        for variant in missing build path collision; do
+            test "$(grep -Fxc "Recovery lab $kind $variant passed" "$work/results")" = 1
+            echo "Recovery lab $kind $variant passed"
+        done
         pattern="^Timer return $kind ms [0-9]+ [0-9]+$"
         test "$(grep -Ec "$pattern" "$work/results")" = 1
         grep -E "$pattern" "$work/results"

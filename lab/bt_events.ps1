@@ -6,6 +6,8 @@ $owners = [Collections.Generic.HashSet[uint32]]::new()
 $exits = [Collections.Generic.HashSet[uint32]]::new()
 $attempts = [Collections.Generic.HashSet[string]]::new()
 $sockets = @{}
+$timedPort = [int]$env:VE_TIMED_PORT
+$firstConnect = 0
 $scoped = $env:VE_SCOPE -eq 'workers'
 $roles = @{}
 $utp = $env:VE_UTP -eq 'probe'
@@ -138,6 +140,12 @@ Get-WinEvent -Path $env:VE_ETL -Oldest -FilterXPath $filter -ErrorAction Stop | 
                     $pairAttempt = $true
                     return
                 }
+                if ($timedPort -and $id -in 1018,1021 -and $p[0].Value -eq 0 -and
+                    $sockets[$socket] -eq 6 -and $address -match '^0200(....)7F000001' -and
+                    [Convert]::ToUInt16($Matches[1], 16) -eq $timedPort) {
+                    $ticks = $_.TimeCreated.ToUniversalTime().Ticks
+                    if (-not $firstConnect -or $ticks -lt $firstConnect) { $firstConnect = $ticks }
+                }
                 $target = "$id,$($sockets[$socket]),$address"
                 $role = $roles[[uint32]$_.ProcessId]
                 [void]$attempts.Add("$target,$role")
@@ -153,6 +161,7 @@ if (-not $owners.Contains($root) -or -not $owners.SetEquals($exits)) { throw 'In
 if ($pair -and (-not $pairAttempt -or -not $connected -or -not $accepted)) { throw 'Incomplete pair' }
 if ($utp -and (-not $listener -or $inbound -ne 1)) { throw 'Missing probe' }
 $result = @{
+    firstConnect = $firstConnect
     refused = $blocked.Count
     children = $owners.Count - 1
     exits = $exits.Count

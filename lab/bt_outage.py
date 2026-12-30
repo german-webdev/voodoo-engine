@@ -114,7 +114,7 @@ def exhaust(filler, wd):
     require(disk_usage(filler.parent).free < B, "disk pressure not reached")
 
 
-def interrupt(listener, topic, data, wd, done, served, case, payload):
+def serve_prefix(listener, topic, data, wd, done, served):
     from bt_admission import frames
     offsets = set()
     with hello(listener, topic, False) as sock:
@@ -143,6 +143,12 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
             require(not done.done() and monotonic() < deadline, "missing prefix confirmation")
             sleep(.005)
         connected(sock)
+    (wd/"confirmed").touch(exist_ok=False)
+    return last_send
+
+
+def interrupt(listener, topic, data, wd, done, served, case, payload):
+    last_send = serve_prefix(listener, topic, data, wd, done, served)
     start = monotonic()
     if case == "Timer":
         listener.timer["ready"] = start+120

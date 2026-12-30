@@ -143,7 +143,7 @@ def stop(name, logman):
 
 
 @contextmanager
-def trace(allowed, negative=False, workers=0, roles=None):
+def trace(allowed, negative=False, workers=0, roles=None, not_before=None):
     """Start an ephemeral session before the client and drain it after exit."""
     guard()
     system = Path(os.environ["SystemRoot"]) / "System32"
@@ -172,13 +172,23 @@ def trace(allowed, negative=False, workers=0, roles=None):
                                  reader.read_text(encoding="utf-8")],
                                 env=dict(os.environ, VE_ETL=str(path), VE_CLIENT=str(client[0]),
                                          VE_SUPERVISOR=str(os.getpid()),
+                                         VE_TIMED_PORT=str(not_before[0]) if not_before else "",
                                          VE_SCOPE="workers" if roles is not None else "",
                                          VE_UTP="probe" if ("UDP", "sendto", "127.0.0.1", 19203)
                                          in allowed else ""),
                                 capture_output=True, timeout=300)
         if result.returncode:
             raise ValueError(failure(result.stderr))
-        observe(json.loads(result.stdout), allowed, negative, workers, roles)
+        records = json.loads(result.stdout)
+        observe(records, allowed, negative, workers, roles)
+        if not_before:
+            check_attempt(records["firstConnect"], not_before[1])
+
+
+def check_attempt(ticks, referral):
+    # DateTime UTC ticks count 100 ns from 0001-01-01. Reject ties as ambiguous.
+    require(type(ticks) is int and len(referral) == 1 and
+            (ticks-621355968000000000)*100 > referral[0], "missing or premature peer attempt")
 
 
 def run(command, cwd, client, timeout):

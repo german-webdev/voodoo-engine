@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bt_adapter import cancelled, open_handle, select
 from bt_isolated import guard
-from bt_recheck import recheck
+from bt_recheck import recheck, scan
 from bt_readonly import Seed
 from bt_resolve import resolve
 from bt_discovery import Discovery, PrivateConflict, V4
@@ -286,6 +286,7 @@ def serve(admitted):
     retry = 0
     wanted = []
     seed = None
+    scanning = None
     checked = False
     try:
         if history is not None:
@@ -308,6 +309,13 @@ def serve(admitted):
             op = msg["op"]
             if op == "shutdown":
                 break
+            if scanning is not None:
+                check(op in ("check_next", "check_abort"), "scan in progress")
+                if op == "check_abort":
+                    scanning.close()
+                    scanning = None
+                    reply()
+                    continue
             if history is not None:
                 check(op in ("seed", "seed_sample", "stop_seed"), "resume only")
             if seed is not None:
@@ -479,14 +487,24 @@ def serve(admitted):
                     session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
                 source.stop(downloaded)
                 running = False
-            elif op == "recheck":
+            elif op in ("recheck", "check_next"):
                 check(not running, "pause first")
-                recheck(root, layout, cancelled)
-                checked = True
+                if op == "recheck":
+                    checked = False
+                    scanning = scan(root, layout, cancelled)
+                check(scanning is not None, "scan not started")
+                progress = next(scanning, None)
+                if progress is None:
+                    scanning = None
+                    checked = True
+                reply(read=progress)
+                continue
             else:
                 raise ValueError("unknown request")
             reply()
     finally:
+        if scanning is not None:
+            scanning.close()
         if seed is not None:
             seed.close()
         if handle is not None and handle.is_valid():

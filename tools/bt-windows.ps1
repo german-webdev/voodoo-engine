@@ -92,6 +92,12 @@ try {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
+            foreach ($variant in 'missing', 'build', 'path', 'collision') {
+                if (@($report -ceq "Recovery lab $kind $variant passed").Count -ne 1) {
+                    throw 'Incomplete recovery trial'
+                }
+                "Recovery lab $kind $variant passed"
+            }
             $timer = @($report -cmatch "^Timer return $kind ms [0-9]+ [0-9]+$")
             if ($timer.Count -ne 1) { throw 'Incomplete timer return trial' }
             $timer[0]

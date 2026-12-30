@@ -134,24 +134,42 @@ def worker_groups(traces, workers):
     return groups
 
 
-def observe(cmd, wd, allowed, ports, timeout=60, *, workers=1, by_worker=None):
+def timed_traces(traces, port, referral):
+    """Compare syscall entry times across threads before ordinary trace attribution."""
+    first = None
+    for lines in traces.values():
+        for i, record in enumerate(lines):
+            match = re.fullmatch(r"(\d+)\.(\d{6}) +(.+)", record)
+            require(match, "missing syscall time")
+            line = lines[i] = match[3]
+            if line.startswith("connect(") and "sin_port=" in line and target(line) == ("127.0.0.1", port):
+                micros = int(match[1])*1_000_000+int(match[2])
+                first = micros if first is None else min(first, micros)
+    require(len(referral) == 1 and first is not None and first*1000 > referral[0],
+            "missing or premature peer attempt")
+
+
+def observe(cmd, wd, allowed, ports, timeout=60, *, workers=1, by_worker=None, not_before=None):
     if by_worker is not None:
         require(len(by_worker) == workers and set().union(*(s for s, _ in by_worker)) == allowed,
                 "worker policy")
     guard()
     if sys.platform == "win32":
         roles = None if by_worker is None else [s for s, _ in by_worker]
-        with bt_windows.trace(allowed, workers=workers, roles=roles) as client:
+        with bt_windows.trace(allowed, workers=workers, roles=roles, not_before=not_before) as client:
             return bt_windows.run(cmd, wd, client, timeout)
     with tempfile.TemporaryDirectory() as logs:
         env = dict(PATH="/usr/bin:/bin", HOME=str(wd), TMPDIR=str(wd),
                    VE_PARENT_NET=os.environ["VE_PARENT_NET"])
         creation = ",clone,clone3,fork,vfork" if by_worker is not None else ""
         result = subprocess.run(["timeout", "-k", "2", str(timeout), "strace", "-ff", "-yy",
+                                 *(["-ttt"] if not_before else []),
                                  "-s", "0", "-o", str(Path(logs)/"trace"),
                                  "-e", "trace="+TRACE+",execve,execveat"+creation, *cmd], cwd=wd, env=env, text=True,
                                 stdout=subprocess.PIPE, check=True, timeout=timeout+10)
         traces = {int(p.suffix[1:]): p.read_text().splitlines() for p in Path(logs).glob("trace.*")}
+        if not_before:
+            timed_traces(traces, *not_before)
         if by_worker is None:
             audit(traces.values(), allowed, ports, workers+1)
         else:

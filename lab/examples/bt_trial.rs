@@ -3,6 +3,8 @@
 mod outage;
 #[path = "bt_trial/privacy.rs"]
 mod privacy;
+#[path = "bt_trial/recovery.rs"]
+mod recovery;
 
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -109,6 +111,10 @@ fn trial() -> Result<(), Error> {
         })
         .map_err(|_| Error::Storage)?;
     match mode.as_deref().and_then(|p| p.to_str()) {
+        Some(
+            which @ ("--cut" | "--cut-collision" | "--restore-build" | "--restore-path"
+            | "--restore-missing"),
+        ) => return recovery::trial(&mut backend, &limits, &raw, which),
         Some("--idle") => return outage::idle(&mut backend, &limits, &raw),
         Some("--outage" | "--outage-pause" | "--outage-disk" | "--outage-timer") => {
             let case = match mode.as_deref().and_then(|p| p.to_str()) {

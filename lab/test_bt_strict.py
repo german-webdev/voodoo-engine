@@ -11,7 +11,7 @@ from bt_adapter import select
 from bt_worker import finished, pause_and_flush
 from bt_admission import check_subset
 from bt_generate import build
-from bt_recheck import recheck
+from bt_recheck import recheck, scan
 from bt_strict import LIMITS, Reader, inspect, match_info, topics
 from bt_resolve import collect
 from bt_verify import B, P, decode, reference
@@ -196,6 +196,30 @@ class Strict(unittest.TestCase):
                     check_subset(meta, files, observed, False)
             with self.assertRaises(ValueError):
                 check_subset(meta, files, {2}, True)
+
+    def test_partial_scan_does_not_authorize_a_result(self):
+        layout = inspect(self.edge).layout
+        data = bytes(2 << 20)+b"tail"
+        hashes = b"".join(sha1(data[i:i+P]).digest() for i in range(0, len(data), P))
+        files = (replace(layout.files[0], path=("first",), size=1, root=b""),
+                 replace(layout.files[1], path=("second",), size=len(data)-1, root=b""))
+        layout = replace(layout, files=files, padding=(), pieces=hashes, piece=P, v2=b"")
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root/"first").write_bytes(data[:1])
+            (root/"second").write_bytes(data[1:])
+            partial = scan(root, layout, lambda: False)
+            self.assertEqual(next(partial), (1 << 20)+1)
+            partial.close()
+            (root/"second").write_bytes(data[1:-1]+b"x")
+            retry = scan(root, layout, lambda: False)
+            self.assertEqual(next(retry), (1 << 20)+1)
+            self.assertEqual(next(retry), (2 << 20)+1)
+            with self.assertRaisesRegex(ValueError, "v1 data"):
+                next(retry)
+            (root/"second").write_bytes(data[1:])
+            self.assertEqual(list(scan(root, layout, lambda: False)),
+                             [(1 << 20)+1, (2 << 20)+1])
 
     def test_disk_checks_both_hashes(self):
         layout = inspect(self.edge).layout
