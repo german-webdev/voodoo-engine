@@ -371,7 +371,9 @@ def serve(admitted):
                 status = handle.status()
                 check(not status.errc.value() and (uploading or not status.total_payload_upload),
                       "session error")
-                if uploading and running:
+                # A pressure pause has already folded this handle into the baseline.
+                # Its native statistics are still visible until a resume or retirement.
+                if uploading and running and not limited:
                     check(handle.piece_priority(last) == 0 and not handle.have_piece(last),
                           "reservation lost")
                     source.uploaded = max(source.uploaded, baseline+status.total_payload_upload)

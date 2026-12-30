@@ -227,7 +227,7 @@ def serve_prefix(listener, topic, data, wd, done, served, *, sharing=False):
 
 
 def interrupt(listener, topic, data, wd, done, served, case, payload):
-    last_send = serve_prefix(listener, topic, data, wd, done, served, sharing=case == "Share")
+    last_send = serve_prefix(listener, topic, data, wd, done, served, sharing=listener.sharing)
     start = monotonic()
     if case == "Timer":
         listener.timer["ready"] = start+120
@@ -320,7 +320,7 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         done, events, jobs = Future(), [], []
         served, requested, resumed, transferred = set(), set(), [], []
         listener = Witness(stack, 19203, wd, roles, 0, events, timer)
-        listener.sharing = case == "Share"
+        listener.sharing = case in ("Share", "Disk")
 
         def outage():
             retries = interrupt(listener, topic, large[name.encode()], wd, done, served, case, root/"payload")

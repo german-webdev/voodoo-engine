@@ -371,6 +371,7 @@ struct Pending {
     local: Option<(Vec<u8>, Limits)>,
     reservable: bool,
     resolved_by: Option<Discovery>,
+    magnet: Option<[u8; 32]>,
     manifest: Manifest,
     digest: [u8; 32],
     worker: Worker,
@@ -379,9 +380,15 @@ struct Pending {
 /// Opaque approval target. Reopening the same URI gets a different allocation.
 pub struct MagnetSource(Rc<str>);
 
+fn magnet_digest(resolved_by: Option<Discovery>, source: &[u8]) -> Option<[u8; 32]> {
+    resolved_by.map(|_| Sha256::digest(source).into())
+}
+
 #[derive(PartialEq, Eq)]
 struct UploadScope {
     digest: [u8; 32],
+    // Reconstructed metadata omits the original magnet's tracker list and topic form.
+    magnet: Option<[u8; 32]>,
     root: PathBuf,
     discovery: Discovery,
     rate: u64,
@@ -437,8 +444,15 @@ fn restrict_upload_continuity() {
             Err(Error::Unconfirmed)
         );
     }
+    let magnet = |topic: &str, port: u16| {
+        let uri = format!("magnet:?xt={topic}&tr=http://127.0.0.1:{port}/announce");
+        magnet_digest(Some(Discovery::Tracker(0)), uri.as_bytes())
+    };
+    let btih = format!("urn:btih:{}", "a".repeat(40));
+    let btmh = format!("urn:btmh:1220{}", "b".repeat(64));
     let scope = || UploadScope {
         digest: [3; 32],
+        magnet: magnet(&btih, 19082),
         root: PathBuf::from("a"),
         discovery: Discovery::Tracker(0),
         rate: 1 << 20,
@@ -453,6 +467,22 @@ fn restrict_upload_continuity() {
     previous.released.set(Some(16_384));
     assert_eq!(previous.carry(&scope()), Ok(json!([16_384, identity])));
     for changed in [
+        UploadScope {
+            magnet: magnet_digest(None, b"local"),
+            ..scope()
+        },
+        UploadScope {
+            magnet: magnet(&btih, 19083),
+            ..scope()
+        },
+        UploadScope {
+            magnet: magnet(&btmh, 19082),
+            ..scope()
+        },
+        UploadScope {
+            magnet: magnet(&format!("{btih}&xt={btmh}"), 19082),
+            ..scope()
+        },
         UploadScope {
             digest: [4; 32],
             ..scope()
@@ -640,6 +670,7 @@ impl Rasterbar {
             local: (reservable && cancel.is_none()).then(|| (raw.to_vec(), limits.clone())),
             reservable,
             resolved_by,
+            magnet: magnet_digest(resolved_by, raw),
             manifest: manifest.clone(),
             digest,
             worker,
@@ -786,9 +817,10 @@ impl BtBackend for Rasterbar {
             return Err(Error::Unsupported);
         }
         let lock = claim(grant.staging_root, manifest)?;
-        let digest = slot.as_ref().ok_or(Error::Invalid)?.digest;
+        let admitted = slot.as_ref().ok_or(Error::Invalid)?;
         let scope = rate.filter(|_| seed.is_none()).map(|rate| UploadScope {
-            digest,
+            digest: admitted.digest,
+            magnet: admitted.magnet,
             root: grant.staging_root.to_owned(),
             discovery: policy.discovery,
             rate,

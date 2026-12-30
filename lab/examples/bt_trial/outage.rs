@@ -51,7 +51,7 @@ fn acquire(
             discovery: Discovery::Tracker(0),
             transport: Transport::Tcp,
             seed: Seed::Off,
-            upload_bytes_per_second: if task == 1 && matches!(case, Case::Share) {
+            upload_bytes_per_second: if task == 1 && matches!(case, Case::Share | Case::Disk(_)) {
                 std::num::NonZeroU64::new(1 << 20)
             } else {
                 None
@@ -150,7 +150,7 @@ pub fn trial(
     let mut slot = acquire(backend, limits, input, 1, 1, &case)?;
     slot.run(1)?;
     let start = Instant::now();
-    let sharing = matches!(case, Case::Share);
+    let sharing = matches!(case, Case::Share | Case::Disk(_));
     let expected_upload = if sharing { BLOCK } else { 0 };
     let mut prefix = None;
     let mut stalled = None;
@@ -188,7 +188,19 @@ pub fn trial(
             {
                 break;
             }
-            State::LocalLimited if stalled.is_some() && matches!(case, Case::Disk(_)) => break,
+            State::LocalLimited if stalled.is_some() && matches!(case, Case::Disk(_)) => {
+                // Poll the same paused handle again before the owner explicitly drains it.
+                tick(start, 85)?;
+                let again = slot.sample()?;
+                if !matches!(again.state, State::LocalLimited)
+                    || again.peers != 0
+                    || again.uploaded != BLOCK
+                    || again.verified_selected != PREFIX
+                {
+                    return Err(Error::Unconfirmed);
+                }
+                break;
+            }
             _ => return Err(Error::Unconfirmed),
         }
         tick(start, 85)?;
