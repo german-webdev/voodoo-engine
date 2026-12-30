@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
-const BUILD: &str = "rasterbar-2.1.3/lab-worker-5";
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-6";
 type Result<T> = std::result::Result<T, Error>;
 
 struct Worker {
@@ -110,11 +110,17 @@ impl Worker {
             .ok_or(Error::Unconfirmed)?
             .try_send(bytes)
             .map_err(|_| Error::Unconfirmed)?;
-        let until = Instant::now() + Duration::from_secs(30);
+        let mut until = Instant::now() + Duration::from_secs(30);
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                self.abort();
-                return Err(Error::Cancelled);
+                if matches!(op, Some("recheck" | "check_next")) {
+                    // Let the current bounded read finish so the worker can
+                    // acknowledge check_abort. A wedged read cannot release the grant.
+                    until = until.min(Instant::now() + Duration::from_secs(1));
+                } else {
+                    self.abort();
+                    return Err(Error::Cancelled);
+                }
             }
             match self.replies.recv_timeout(TICK) {
                 Ok(value) => {
@@ -215,6 +221,12 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
                 "peers",
             ]
         }
+        Some("recheck" | "check_next") => {
+            if !value["read"].is_null() && value["read"].as_u64().is_none_or(|n| n == 0) {
+                return Err(Error::Unconfirmed);
+            }
+            &["read"]
+        }
         Some("sample") => {
             if !value["done"].is_boolean()
                 || match value["stall"].as_str() {
@@ -256,6 +268,19 @@ fn require_exact_acknowledgement() {
         ),
         Err(Error::Unconfirmed)
     );
+    for op in ["recheck", "check_next"] {
+        for good in [json!({"read":null}), json!({"read":1})] {
+            assert!(validate_reply(good, Some(op)).is_ok());
+        }
+        for bad in [
+            json!({}),
+            json!({"read":0}),
+            json!({"read":false}),
+            json!({"read":1,"done":true}),
+        ] {
+            assert_eq!(validate_reply(bad, Some(op)), Err(Error::Unconfirmed));
+        }
+    }
     let idle = json!({"done":false,"verified":0,"uploaded":0,"peers":0,"stall":"no_candidates"});
     assert!(validate_reply(idle.clone(), Some("sample")).is_ok());
     for (field, value) in [
@@ -1038,17 +1063,46 @@ impl Session for Active {
         Ok(None)
     }
 
-    fn recheck(&mut self, cancel: &AtomicBool) -> Result<()> {
+    fn recheck_with_progress(
+        &mut self,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
         self.paused()?;
         self.checked = false;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        self.worker
-            .get_mut()
-            .call(json!({"op":"recheck"}), &[], Some(cancel))?;
-        self.checked = true;
-        Ok(())
+        let total = self.manifest.files.iter().try_fold(0_u64, |sum, file| {
+            sum.checked_add(file.bytes).ok_or(Error::Invalid)
+        })?;
+        let worker = self.worker.get_mut();
+        let mut op = "recheck";
+        let mut last = 0;
+        loop {
+            let response = worker.call(json!({"op":op}), &[], Some(cancel))?;
+            let Some(read) = response["read"].as_u64() else {
+                if total >> 20 != last >> 20 {
+                    return Err(Error::Unconfirmed);
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                self.checked = true;
+                return Ok(());
+            };
+            if read > total || read >> 20 != (last >> 20) + 1 || read % (1 << 20) >= 16_384 {
+                worker.call(json!({"op":"check_abort"}), &[], None)?;
+                return Err(Error::Unconfirmed);
+            }
+            last = read;
+            progress(read);
+            if cancel.load(Ordering::Acquire) {
+                worker.call(json!({"op":"check_abort"}), &[], None)?;
+                return Err(Error::Cancelled);
+            }
+            op = "check_next";
+        }
     }
 
     fn seed_read_only(&mut self, published_root: &Path) -> Result<()> {

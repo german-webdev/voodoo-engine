@@ -329,6 +329,8 @@ if __name__ == "__main__":
             from bt_privacy import suite as privacy
             privacy(cmd, inputs, seed)
             if os.environ.get("VE_BT_OUTAGE") == "1":
+                from bt_recovery import suite as recovery
+                recovery(cmd, inputs, seed)
                 from bt_outage import suite as outage
                 outage(cmd, inputs, seed)
                 from bt_idle import suite as idle

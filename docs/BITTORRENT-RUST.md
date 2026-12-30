@@ -68,7 +68,22 @@ The empty interface list prevented uTP progress for 60 seconds. With an explicit
 
 A successful empty public tracker response previously failed the Rust run immediately. For TCP downloads with one explicit tracker, hold the native handle paused and poll the same authority on a sample after its advertised interval. An empty refresh updates the deadline without resetting the original clock. A failed refresh fails closed. On the first nonempty list resume the handle and connect to a validated candidate. Pause cancels the wait and stops the announce cycle without waiting for a second native pause alert. Resolution, read-only seeding, PEX and private failover retain their own policies.
 
-Version 5 of the lab worker protocol requires an explicit `stall` reason in every transfer sample. The Rust owner rejects unknown reasons, a stall at completion or while paused, and peers during `no_candidates`, `local_limited` or `waiting_peers`. A continuous wait of at least 30 seconds yields `State::Stalled(Stall::NoCandidates)`. The [tracker witness](../lab/bt_policy.py) returns an empty compact list, an empty expanded list and finally a single peer. Check the exact announce order, minimum intervals, referral before acceptance, observed endpoints, disk recheck and payload on every format. For v1 require the first stall report between 30 and 31 seconds from starting the run. For v2 pause through the first interval and reject a stale epoch before restarting. Hybrid exercises the short uninterrupted path.
+Version 6 of the lab worker protocol requires an explicit `stall` reason in every transfer sample. The Rust owner rejects unknown reasons, a stall at completion or while paused, and peers during `no_candidates`, `local_limited` or `waiting_peers`. A continuous wait of at least 30 seconds yields `State::Stalled(Stall::NoCandidates)`. The [tracker witness](../lab/bt_policy.py) returns an empty compact list, an empty expanded list and finally a single peer. Check the exact announce order, minimum intervals, referral before acceptance, observed endpoints, disk recheck and payload on every format. For v1 require the first stall report between 30 and 31 seconds from starting the run. For v2 pause through the first interval and reject a stale epoch before restarting. Hybrid exercises the short uninterrupted path.
+
+## Recovery across owner exit
+
+The long profile runs the [restart witness](../lab/bt_recovery.py) with [two separate Rust owners](../lab/examples/bt_trial/recovery.rs) and independent traces for each owner and worker. The seed offers all 256 pieces of a public 64 MiB input, serves the first 32 chosen pieces and waits for verified progress. The first owner drains and exits. Staging survives that process. The host records only a need for a full check. There is no native resume blob and no peer or path authority in a checkpoint.
+
+After exit change one byte inside a served piece, sync the file and restore its precise modification time. For each of v1, v2 and hybrid use four new profiles.
+
+- Remove the host record before restart.
+- Supply an opaque hint marked with a different build.
+- Supply a hint naming a directory outside the grant. Keep a sentinel there.
+- Force an exclusive-create collision when recording the checkpoint disposition. Require the previous file to remain intact and use no hint.
+
+On restart keep the handle paused until an explicit run on the new epoch. The tracker withholds the seed for two replies. Reject contact before the referral. Never import hints. Require exactly the missing pieces plus the damaged one, 225 pieces in all, no uploads and a complete byte comparison. The collision exercises failure to save the host disposition. This profile does not implement native fast resume.
+
+For the final disk check, the [worker](../lab/bt_recheck.py) yields read progress at the first block boundary crossing each MiB. Progress does not authorize seeding. Cancel after a real MiB of I/O, close the suspended scan before acknowledging cancellation and require a paused session with zero peers. Restart at byte zero and require all 64 reports and the terminal successful hash checks. A stuck read gets at most one second after cancellation before the owner treats the worker as unconfirmed. Keep the grant on failure. Version 6 changes the private recheck protocol only. The public engine API is unchanged.
 
 ## Losing a live peer
 
