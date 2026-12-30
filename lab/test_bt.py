@@ -557,6 +557,15 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(read(b"\0\1\0\1"))
 
+    def test_carried_upload(self):
+        from bt_worker import carried_upload
+        staging = "a"*64
+        self.assertEqual(carried_upload([16384, staging], staging), 16384)
+        for bad in ([16384, "b"*64], [True, staging], [-1, staging], [1 << 64, staging],
+                    [0], [1, staging, 3], {}):
+            with self.assertRaises(ValueError):
+                carried_upload(bad, staging)
+
     def test_referral_times(self):
         from bt_network import timed_traces
         from bt_windows import check_attempt

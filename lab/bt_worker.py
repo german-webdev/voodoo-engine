@@ -161,6 +161,12 @@ class Outage:
         return True
 
 
+def carried_upload(carry, staging_id):
+    check(type(carry) is list and len(carry) == 2 and carry[1] == staging_id and
+          type(carry[0]) is int and 0 <= carry[0] < 1 << 64, "upload continuity")
+    return carry[0]
+
+
 def serve(admitted):
     msg = receive()
     if msg["op"] == "shutdown":
@@ -184,25 +190,28 @@ def serve(admitted):
               source.total <= 4 << 20 and len(layout.files[0].path) == 1,
               "seed limits")
     history = msg.get("history")
-    if limits is not None:
-        meta = root.stat()
-        staging_id = sha256(repr((meta.st_dev, meta.st_ino)).encode("ascii")).hexdigest()
+    meta = root.stat()
+    staging_id = sha256(repr((meta.st_dev, meta.st_ino)).encode("ascii")).hexdigest()
+    carry = msg["carry"]
+    if carry is not None:
+        check(rate is not None and limits is None and history is None, "upload continuity")
+        source.uploaded = carried_upload(carry, staging_id)
     if history is not None:
         check(limits is not None and type(history) is list and len(history) == 4 and history[3] == staging_id and
               all(type(n) is int and 0 <= n < 1 << 64 for n in history[:2]) and
               type(history[2]) is str and len(history[2]) == 64, "seed history")
         source.uploaded = history[0]
-    uploading = rate is not None and history is None
+    uploading = rate is not None and history is None and carry is None
     last = (source.total-1)//layout.piece
     if rate is not None:
         check(type(rate) is int and 16384 <= rate <= 1048576 and not layout.private and
               type(route) is int and transport == "tcp" and len(layout.files) == 1 and
-              last >= 2 and (history is not None or not root.joinpath(*layout.files[0].path).exists()), "upload grant")
+              last >= 2 and (not uploading or not root.joinpath(*layout.files[0].path).exists()), "upload grant")
     host = source.targets[0][1] if source.targets else V4
     check(all(t[1] == host for t in source.targets), "mixed address families")
     session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
     fallback = transport == "mixed"
-    baseline = 0
+    baseline = source.uploaded
 
     def apply_selection():
         priorities = select(identity, admitted, wanted, indices, count)
@@ -278,7 +287,7 @@ def serve(admitted):
             handle.connect_peer(peer)
 
     peer = None
-    resume_upload = False
+    resume_upload = carry is not None
     waiting = None
     outage = None
     limited = False
@@ -303,7 +312,7 @@ def serve(admitted):
                 time.sleep(.02)
             pause_and_flush(lt, session, handle)
             checked = True
-        reply()
+        reply(staging_id=staging_id)
         while True:
             msg = receive()
             op = msg["op"]
@@ -341,7 +350,7 @@ def serve(admitted):
                     restore_upload()
                     resume_upload = False
                 wait_empty = type(route) is int and not layout.private and transport == "tcp"
-                outage = Outage() if wait_empty and rate is None and len(layout.files) == 1 else None
+                outage = Outage() if wait_empty and limits is None and len(layout.files) == 1 else None
                 if outage is not None:
                     check(disk_usage(root).free >= 16384, "no storage credit")
                     session.apply_settings(dict(close_redundant_connections=False))
@@ -455,7 +464,7 @@ def serve(admitted):
                         # connect_peer queues a candidate. Queue while drained so
                         # the resume boost can dispatch it immediately instead
                         # of waiting for the session's periodic peer scan.
-                        pause_and_flush(lt, session, handle)
+                        pause()
                         session.set_ip_filter(lt.ip_filter())
                         connect(peer)
                         handle.resume()

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
-const BUILD: &str = "rasterbar-2.1.3/lab-worker-6";
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-7";
 type Result<T> = std::result::Result<T, Error>;
 
 struct Worker {
@@ -196,6 +196,15 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             "trackers",
             "reservable",
         ],
+        Some("prepare") => {
+            if value["staging_id"]
+                .as_str()
+                .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(Error::Unconfirmed);
+            }
+            &["staging_id"]
+        }
         Some("seed_sample") => {
             if value["uploaded"].as_u64().is_none()
                 || value["elapsed"].as_u64().is_none()
@@ -370,6 +379,118 @@ struct Pending {
 /// Opaque approval target. Reopening the same URI gets a different allocation.
 pub struct MagnetSource(Rc<str>);
 
+#[derive(PartialEq, Eq)]
+struct UploadScope {
+    digest: [u8; 32],
+    root: PathBuf,
+    discovery: Discovery,
+    rate: u64,
+}
+
+struct Epoch {
+    number: u64,
+    // None until the worker has drained, exited and released its storage lock.
+    released: Rc<Cell<Option<u64>>>,
+    scope: Option<UploadScope>,
+    staging_id: String,
+}
+
+impl Epoch {
+    fn carry(&self, scope: &UploadScope) -> Result<Value> {
+        if self.scope.as_ref() != Some(scope) {
+            return Err(Error::Unsupported);
+        }
+        Ok(json!([
+            self.released.get().ok_or(Error::Blocked)?,
+            self.staging_id
+        ]))
+    }
+}
+
+fn upload_carry(
+    epochs: &HashMap<u64, Epoch>,
+    task: u64,
+    scope: Option<&UploadScope>,
+    path: &Path,
+) -> Result<Value> {
+    if let Some(previous) = epochs.get(&task) {
+        previous.carry(scope.ok_or(Error::Unsupported)?)
+    } else if path.try_exists().map_err(|_| Error::Storage)? {
+        Err(Error::Unsupported)
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+#[test]
+fn restrict_upload_continuity() {
+    let identity = "a".repeat(64);
+    let ack = json!({"staging_id": identity});
+    assert!(validate_reply(ack, Some("prepare")).is_ok());
+    for bad in [
+        json!({}),
+        json!({"staging_id": "z".repeat(64)}),
+        json!({"staging_id": identity, "uploaded": 1}),
+    ] {
+        assert_eq!(
+            validate_reply(bad, Some("prepare")),
+            Err(Error::Unconfirmed)
+        );
+    }
+    let scope = || UploadScope {
+        digest: [3; 32],
+        root: PathBuf::from("a"),
+        discovery: Discovery::Tracker(0),
+        rate: 1 << 20,
+    };
+    let previous = Epoch {
+        number: 1,
+        released: Rc::new(Cell::new(None)),
+        scope: Some(scope()),
+        staging_id: identity.clone(),
+    };
+    assert_eq!(previous.carry(&scope()), Err(Error::Blocked));
+    previous.released.set(Some(16_384));
+    assert_eq!(previous.carry(&scope()), Ok(json!([16_384, identity])));
+    for changed in [
+        UploadScope {
+            digest: [4; 32],
+            ..scope()
+        },
+        UploadScope {
+            root: PathBuf::from("b"),
+            ..scope()
+        },
+        UploadScope {
+            discovery: Discovery::Tracker(1),
+            ..scope()
+        },
+        UploadScope {
+            rate: 16_384,
+            ..scope()
+        },
+    ] {
+        assert_eq!(previous.carry(&changed), Err(Error::Unsupported));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("payload");
+    fs::write(&path, b"existing").unwrap();
+    let mut tasks = HashMap::from([(1, previous)]);
+    assert_eq!(
+        upload_carry(&tasks, 2, Some(&scope()), &path),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        upload_carry(&tasks, 1, None, &path),
+        Err(Error::Unsupported)
+    );
+    tasks.get_mut(&1).unwrap().scope = None;
+    assert_eq!(
+        upload_carry(&tasks, 1, Some(&scope()), &path),
+        Err(Error::Unsupported)
+    );
+}
+
 /// Trusted launch configuration, supplied by the lab supervisor only.
 pub struct Rasterbar {
     python: PathBuf,
@@ -377,7 +498,7 @@ pub struct Rasterbar {
     module: PathBuf,
     waiting: RefCell<Option<std::rc::Weak<str>>>,
     pending: RefCell<Option<Pending>>,
-    epochs: HashMap<u64, (u64, Rc<Cell<bool>>)>,
+    epochs: HashMap<u64, Epoch>,
 }
 
 fn parse<T>(value: Value, decode: impl FnOnce(Value) -> serde_json::Result<T>) -> Result<T> {
@@ -645,7 +766,7 @@ impl BtBackend for Rasterbar {
         if self
             .epochs
             .get(&grant.task)
-            .is_some_and(|(last, active)| active.get() || grant.epoch <= *last)
+            .is_some_and(|last| last.released.get().is_none() || grant.epoch <= last.number)
         {
             return Err(Error::Blocked);
         }
@@ -665,19 +786,35 @@ impl BtBackend for Rasterbar {
             return Err(Error::Unsupported);
         }
         let lock = claim(grant.staging_root, manifest)?;
+        let digest = slot.as_ref().ok_or(Error::Invalid)?.digest;
+        let scope = rate.filter(|_| seed.is_none()).map(|rate| UploadScope {
+            digest,
+            root: grant.staging_root.to_owned(),
+            discovery: policy.discovery,
+            rate,
+        });
+        let mut carry = Value::Null;
         if rate.is_some() {
             let path = manifest.files[0]
                 .components
                 .iter()
                 .fold(grant.staging_root.to_owned(), |path, part| path.join(part));
-            if path.try_exists().map_err(|_| Error::Storage)? {
-                return Err(Error::Unsupported);
-            }
+            carry = upload_carry(&self.epochs, grant.task, scope.as_ref(), &path)?;
         }
         let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
-        let request = json!({"op":"prepare", "root":grant.staging_root, "route":discovery, "transport":transport,"rate":rate,"seed":seed});
-        pending.worker.call(request.clone(), &[], None)?;
+        let request = json!({
+            "op":"prepare", "root":grant.staging_root, "route":discovery,
+            "transport":transport, "rate":rate, "seed":seed, "carry":carry,
+        });
+        let ack = pending.worker.call(request.clone(), &[], None)?;
+        if !carry.is_null() && carry[1] != ack["staging_id"] {
+            return Err(Error::Unconfirmed);
+        }
+        let staging_id = ack["staging_id"]
+            .as_str()
+            .ok_or(Error::Unconfirmed)?
+            .to_owned();
         let restart = pending
             .local
             .filter(|_| seed.is_some())
@@ -693,13 +830,23 @@ impl BtBackend for Rasterbar {
                 staging: grant.staging_root.to_owned(),
             });
         // Failed shutdown (including implicit drop) cannot release the task.
-        let active = Rc::new(Cell::new(true));
-        self.epochs
-            .insert(grant.task, (grant.epoch, active.clone()));
+        let released = Rc::new(Cell::new(None));
+        let retain_upload = scope.is_some();
+        self.epochs.insert(
+            grant.task,
+            Epoch {
+                number: grant.epoch,
+                released: released.clone(),
+                scope,
+                staging_id,
+            },
+        );
         Ok(Box::new(Active {
             worker: RefCell::new(pending.worker),
             lock: Some(lock),
-            active,
+            released,
+            retain_upload,
+            reported_upload: Cell::new(carry[0].as_u64().unwrap_or_default()),
             epoch: grant.epoch,
             manifest: pending.manifest,
             selection,
@@ -918,7 +1065,9 @@ struct Active {
     // Drop the worker before releasing the storage claim, even on early return.
     worker: RefCell<Worker>,
     lock: Option<fs::File>,
-    active: Rc<Cell<bool>>,
+    released: Rc<Cell<Option<u64>>>,
+    retain_upload: bool,
+    reported_upload: Cell<u64>,
     epoch: u64,
     manifest: Manifest,
     selection: Selection,
@@ -1004,9 +1153,13 @@ impl Session for Active {
         )?;
         let verified_selected = report["verified"].as_u64().ok_or(Error::Unconfirmed)?;
         let uploaded = report["uploaded"].as_u64().ok_or(Error::Unconfirmed)?;
-        if verified_selected > self.total || (!self.can_upload && uploaded != 0) {
+        if verified_selected > self.total
+            || (!self.can_upload && uploaded != 0)
+            || uploaded < self.reported_upload.get()
+        {
             return Err(Error::Unconfirmed);
         }
+        self.reported_upload.set(uploaded);
         let state = match report["stall"].as_str() {
             Some("none") if !self.running => State::Paused,
             Some("none") if report["done"] == true && verified_selected == self.total => {
@@ -1146,13 +1299,21 @@ impl Session for Active {
 
     fn shutdown(&mut self) -> Result<()> {
         if self.lock.is_some() {
+            let mut uploaded = 0;
             if self.suspended.is_none() {
                 self.restart = None;
                 self.pause()?;
+                if self.retain_upload {
+                    let sample = self.sample()?;
+                    if !matches!(sample.state, State::Paused) || sample.peers != 0 {
+                        return Err(Error::Unconfirmed);
+                    }
+                    uploaded = sample.uploaded;
+                }
                 self.worker.get_mut().stop()?;
             }
             self.lock.take();
-            self.active.set(false);
+            self.released.set(Some(uploaded));
         }
         Ok(())
     }

@@ -27,7 +27,7 @@ cmp "$out/first.so" "$out/second.so"
 readelf -d "$out/first.so"
 ```
 
-The required module digest is `ead69db4cdadd4d963e6c70875c7111655e91233ba59b0d2bccb697dd4b6d66e`. The supervisor and worker check it independently for `libtorrent.so`. Keep the old wheel name and digest separate. Reject any other module. To run the live gate use `bash tools/bt-ubuntu.sh` on native Ubuntu 24.04 x86-64 ext4. It builds once and requires that digest before the disconnected trial can start. Do not import the module to test it on a connected host. Use `bash tools/bt-ubuntu.sh --outage` to include twelve [restart trials](BITTORRENT-RUST.md#recovery-across-owner-exit), three [long peer interruptions](BITTORRENT-RUST.md#losing-a-live-peer), three manual pauses, three returns without notification and nine [initial stalls](BITTORRENT-RUST.md#initial-stalls) after the standard suite.
+The required module digest is `ead69db4cdadd4d963e6c70875c7111655e91233ba59b0d2bccb697dd4b6d66e`. The supervisor and worker check it independently for `libtorrent.so`. Keep the old wheel name and digest separate. Reject any other module. To run the live gate use `bash tools/bt-ubuntu.sh` on native Ubuntu 24.04 x86-64 ext4. It builds once and requires that digest before the disconnected trial can start. Do not import the module to test it on a connected host. Use `bash tools/bt-ubuntu.sh --outage` to include twelve [restart trials](BITTORRENT-RUST.md#recovery-across-owner-exit), three [long peer interruptions](BITTORRENT-RUST.md#losing-a-live-peer), three manual pauses, three returns without notification, three [upload handoffs](BITTORRENT-RUST.md#upload-across-grants) and nine [initial stalls](BITTORRENT-RUST.md#initial-stalls) after the standard suite.
 
 ### Storage pressure
 
