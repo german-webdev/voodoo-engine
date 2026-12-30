@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string]$Kit,
     [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SHA256,
     [ValidateSet('v1', 'v2', 'hybrid')][string]$PerfKind,
-    [ValidateSet('probe', 'base', 'early', 'late')][string]$PerfBatch
+    [ValidateSet('probe', 'base', 'early', 'late', 'long')][string]$PerfBatch
 )
 $ErrorActionPreference = 'Stop'
 if ([bool]$PerfKind -ne [bool]$PerfBatch) { throw 'Supply both PERF-07 arguments' }
@@ -59,8 +59,8 @@ try {
         if ($batch) {
             Invoke-TrialPython 'performance' "lab/bt_perf.py wheel runtime/bt_trial.exe $kind $batch"
             $report = Get-Content -LiteralPath .\performance.out
-            $count = @{probe = 3; base = 44; early = 12; late = 12}[$batch]
-            $samples = @($report -cmatch "^B-A sample $kind $batch (torrent|magnet|return) -?[0-9]+ \{[a-z0-9_\x22,:]+\}$")
+            $count = @{probe = 3; base = 44; early = 12; late = 12; long = 1}[$batch]
+            $samples = @($report -cmatch "^B-A sample $kind $batch (torrent|magnet|return|cycles) -?[0-9]+ \{[a-z0-9_\x22,:]+\}$")
             if (@($report -match ' observed \d+ destinations$').Count -ne 4 -or
                 $samples.Count -ne $count -or $report[-1] -cne "B-A complete $kind $batch $count") {
                 throw 'Incomplete PERF-07 batch'

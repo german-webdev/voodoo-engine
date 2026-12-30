@@ -15,7 +15,7 @@ if sys.platform != "win32":
         return sum(map(int, fields[11:15])) * 1_000_000 // os.sysconf("SC_CLK_TCK")
 
 
-def sample(wd, done, times, count, verify):
+def sample(wd, done, times, count, verify, *, markers=("first", "again")):
     usage = Usage()
     seen = set()
     owner = None
@@ -23,7 +23,7 @@ def sample(wd, done, times, count, verify):
     due = 0
     try:
         while not done.done():
-            for label in ("ready", "first", "again", "finished"):
+            for label in ("ready", *markers, "finished"):
                 if label not in times and (wd/label).exists():
                     times[label] = monotonic_ns()
                     if label == "ready":

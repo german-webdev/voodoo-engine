@@ -260,6 +260,8 @@ def report(times, answer, returning, cpu, rss, handles, observations):
 
 
 def schedule(batch):
+    if batch == "long":
+        return [("cycles", 1)]
     if batch == "probe":
         return [(mode, 0) for mode in MODES]
     if batch == "base":
@@ -305,7 +307,11 @@ def batch_run(wheel, owner, kind, batch):
         for mode, index in plan:
             label = f"{kind} {batch} {mode} {index}"
             print("B-A start", label, flush=True)
-            result = trial(command, inputs, seed, kind, mode)
+            if batch == "long":
+                from bt_cycles import cycles
+                result = cycles(command, inputs, seed, kind)
+            else:
+                result = trial(command, inputs, seed, kind, mode)
             print("B-A sample", label, json.dumps(result, sort_keys=True, separators=(",", ":")),
                   flush=True)
     guard()
