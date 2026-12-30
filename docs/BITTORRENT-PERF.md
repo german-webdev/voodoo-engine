@@ -102,11 +102,15 @@ Require each within the following second. Each 120-second outage includes the
 four independently observed retries and the same stall and shutdown deadlines
 as the single return trial. The released slot must complete a fresh 768 KiB task
 via a separate tracker and peer before the first task gets permission to return.
-Check the queued bytes and accumulated prefix during every outage. Each new
+The final HAVE for each prefix is withheld until the scheduled time. Reject
+a queued announce earlier than 60 seconds after that time, independently of
+the release marker. This allows less than one second of skew relative to the
+observed disconnect. Check the queued bytes and prefix during every outage. Each new
 grant must verify more than the previous prefix. The final grant completes the
 remaining 16 MiB, rechecks and drains before the 30-minute boundary. Observe
 the idle owner through the end of the window, then independently verify all
-seven trees. The network observer attributes traffic separately to the owner
+seven trees before acknowledging the owner and again after exit and witness
+shutdown. The network observer attributes traffic separately to the owner
 and each of the 13 workers.
 
 Report completed trials out of five, each failure and the worst observed

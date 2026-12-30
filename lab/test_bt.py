@@ -52,6 +52,25 @@ class Corpus(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "stall and release"):
                     report(stamps, data, True, 100, 200, 3, 5)
 
+    def test_long_late_change(self):
+        from bt_cycles import BREAKS, NAME, OTHER, verify_trees
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root/"payload").mkdir()
+            (root/"payload"/NAME).write_bytes(b"main")
+            for epoch in range(1, BREAKS+1):
+                queued = root/f"other-{epoch}"
+                queued.mkdir()
+                (queued/OTHER).write_bytes(b"queued")
+            verify_trees(root, b"main", b"queued")
+            (queued/OTHER).write_bytes(b"edited")
+            with self.assertRaisesRegex(ValueError, "verified bytes"):
+                verify_trees(root, b"main", b"queued")
+            (queued/OTHER).write_bytes(b"queued")
+            (queued/"extra").touch()
+            with self.assertRaisesRegex(ValueError, "verified tree"):
+                verify_trees(root, b"main", b"queued")
+
     def test_long_cycle_evidence(self):
         from bt_cycles import offset, report
         from bt_perf import NS, schedule
@@ -97,6 +116,13 @@ class Corpus(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duration"):
             check()
         times["finished"] += 1
+        original = phases[1].copy()
+        fields = ("announce", "connect", "payload", "piece", "last")
+        for seconds, label in enumerate(fields, 1):
+            phases[1][label] = phases[0]["lost"]+seconds*NS
+        with self.assertRaisesRegex(ValueError, "queue handoff"):
+            check()
+        phases[1] = original
         phases[1]["last"] = phases[2]["allowed"]
         with self.assertRaisesRegex(ValueError, "queue handoff"):
             check()

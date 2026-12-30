@@ -175,10 +175,14 @@ def report(answer, times, phases, resources):
             scheduled = times["add"]+offset(epoch)
             require(scheduled <= lost < scheduled+NS and
                     lost+120*NS <= phases[2*epoch]["allowed"] < lost+121*NS, "outage window")
-            require(lost >= phase["last"] and lost < other["announce"] <= other["last"]
+            # The last HAVE cannot leave before scheduled. The prefix marker and close
+            # follow within the same second. Never allow an early queue grant just
+            # because the owner wrote a release marker.
+            require(lost >= phase["last"] and scheduled+60*NS <= other["announce"] <= other["last"]
                     < phases[2*epoch]["allowed"], "queue handoff")
             record[f"stall_{epoch}_us"] = stall-prefix
             record[f"release_{epoch}_us"] = drain-prefix
+            record[f"queued_announce_{epoch}_us"] = (other["announce"]-lost)//1000
             record[f"queue_{epoch}_us"] = (other["last"]-lost)//1000
             record[f"loss_{epoch}_us"] = (lost-times["add"])//1000
         else:
@@ -188,6 +192,16 @@ def report(answer, times, phases, resources):
     require(record["polls"] > 0 and min(record["late_us"], record["missed"]) >= 0, "poll data")
     record["worst_us"] = max(record[f"first_{epoch}_us"] for epoch in range(2, BREAKS+2))
     return record
+
+
+def verify_trees(wd, data, small):
+    for i in range(BREAKS+1):
+        root, name, payload = ((wd/f"other-{i}", OTHER, small) if i else (wd/"payload", NAME, data))
+        path = root/name
+        require(list(root.iterdir()) == [path] and path.stat().st_size == len(payload), "verified tree")
+        received = path.read_bytes()
+        require(received == payload and sha256(received).digest() == sha256(payload).digest(),
+                "verified bytes")
 
 
 def cycles(cmd, inputs, seed, kind):
@@ -233,12 +247,7 @@ def cycles(cmd, inputs, seed, kind):
             seed(peer, done, main, large, [], wd, None, set())
 
         def verify_output():
-            for i in range(BREAKS+1):
-                root, name, payload = ((wd/f"other-{i}", OTHER, small) if i
-                                       else (wd/"payload", NAME, data))
-                require(list(root.iterdir()) == [root/name] and
-                        sha256((root/name).read_bytes()).digest() == sha256(payload).digest(),
-                        "verified tree")
+            verify_trees(wd, data, small)
 
         jobs = [pool.submit(tracker, endpoint(19082, False, True), done, topic, 19082, 19203, events),
                 pool.submit(tracker, endpoint(19083, True, True), done, second, 19083, 19204, events),
@@ -254,6 +263,7 @@ def cycles(cmd, inputs, seed, kind):
             for job in jobs:
                 job.result()
             resources = watch.result()
+        verify_output()  # Repeat after process exit and all witnesses have joined.
         require(events == [(19082+i%2, action, 0) for i in range(ROLES)
                            for action in (b"started", b"stopped")], "slot order")
         return report(answer, times, phases, resources)
