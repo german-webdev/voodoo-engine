@@ -172,6 +172,8 @@ pub enum State {
     Stalled(Stall),
     /// Drain the active grant before another task can take its slot.
     WaitingPeers,
+    /// Storage credit exhausted. Drain without issuing more discovery requests.
+    LocalLimited,
     Verified,
     Seeding,
     SeedStopped(Stop),

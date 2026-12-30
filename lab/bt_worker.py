@@ -4,6 +4,7 @@ from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
+from shutil import disk_usage
 import sys
 import time
 
@@ -146,6 +147,12 @@ class Outage:
         # Only useful data resets the backoff. Handshakes can be short-lived.
         return (2, 4, 8, 16, 30, 60)[min(self.attempt, 5)]
 
+    def dispatched(self, now):
+        # A queued candidate is not a connection. Anchor subsequent delays
+        # to the observed outgoing attempt, including a failed handshake.
+        if self.absent is not None:
+            self.retry = max(self.retry, now + self.delay())
+
     def probe(self, now):
         if self.absent is None or now < self.retry:
             return False
@@ -274,6 +281,7 @@ def serve(admitted):
     resume_upload = False
     waiting = None
     outage = None
+    limited = False
     running = False
     retry = 0
     wanted = []
@@ -327,6 +335,7 @@ def serve(admitted):
                 wait_empty = type(route) is int and not layout.private and transport == "tcp"
                 outage = Outage() if wait_empty and rate is None and len(layout.files) == 1 else None
                 if outage is not None:
+                    check(disk_usage(root).free >= 16384, "no storage credit")
                     session.apply_settings(dict(close_redundant_connections=False))
                     handle.set_flags(lt.torrent_flags.apply_ip_filter)
                     session.set_ip_filter(lt.ip_filter())
@@ -352,6 +361,23 @@ def serve(admitted):
                 progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 observed = msg["files"]
                 done = running and finished(lt, status, progress, layout, indices, wanted)
+                if running and not done and outage is not None:
+                    # Latch storage exhaustion until the owner drains this grant.
+                    # Never probe or penalize a peer while blocked on local storage.
+                    if not limited and disk_usage(root).free < 16384:
+                        if waiting is None:
+                            pause()
+                        else:
+                            # An empty tracker list already holds the handle paused.
+                            waiting = None
+                        limited = True
+                    if limited:
+                        drained = handle.status()
+                        check(drained.flags & lt.torrent_flags.paused and not drained.num_peers and
+                              not drained.errc.value(), "storage drain")
+                        reply(verified=handle.file_progress(lt.torrent_handle.piece_granularity)[indices[0]],
+                              peers=0, uploaded=source.uploaded, done=False, stall="local_limited")
+                        continue
                 if waiting is not None:
                     check(running and status.flags & lt.torrent_flags.paused and not status.num_peers,
                           "unexpected transfer while waiting")
@@ -411,13 +437,22 @@ def serve(admitted):
                         blocked = lt.ip_filter()
                         blocked.add_rule(host, host, 1)
                         session.set_ip_filter(blocked)
+                    if any(isinstance(a, lt.peer_connect_alert) for a in alerts):
+                        outage.dispatched(now)
                     probe = not status.num_peers and stall != "waiting_peers" and outage.probe(now)
                 if running and not done and waiting is None and not status.num_peers and probe:
                     if source.candidates:
                         peer = source.candidates.pop(0)
-                    if outage is not None:
+                    if outage is not None and peer is not None:
+                        # connect_peer queues a candidate. Queue while drained so
+                        # the resume boost can dispatch it immediately instead
+                        # of waiting for the session's periodic peer scan.
+                        pause_and_flush(lt, session, handle)
                         session.set_ip_filter(lt.ip_filter())
-                    connect(peer)
+                        connect(peer)
+                        handle.resume()
+                    else:
+                        connect(peer)
                     retry = time.monotonic()+1
                 reply(verified=sum(progress[indices[i]] for i in observed),
                       peers=peers, uploaded=source.uploaded, done=done,
@@ -425,7 +460,9 @@ def serve(admitted):
                 continue
             elif op == "pause":
                 check(running, "not running")
-                if waiting is None:
+                if limited:
+                    limited = False
+                elif waiting is None:
                     pause()
                 else:
                     # No resume was issued. An already paused handle emits no new pause alert.

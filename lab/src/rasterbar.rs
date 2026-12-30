@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
-const BUILD: &str = "rasterbar-2.1.3/lab-worker-4";
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-5";
 type Result<T> = std::result::Result<T, Error>;
 
 struct Worker {
@@ -219,9 +219,9 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             if !value["done"].is_boolean()
                 || match value["stall"].as_str() {
                     Some("none") => false,
-                    Some("no_candidates" | "waiting_peers" | "connect_failed") => {
-                        value["done"] == true || value["peers"] != 0
-                    }
+                    Some(
+                        "no_candidates" | "waiting_peers" | "local_limited" | "connect_failed",
+                    ) => value["done"] == true || value["peers"] != 0,
                     Some("connected_idle" | "no_useful_pieces") => {
                         value["done"] == true || value["peers"] == 0
                     }
@@ -279,7 +279,7 @@ fn require_exact_acknowledgement() {
             );
         }
     }
-    for reason in ["after_progress", "waiting_peers"] {
+    for reason in ["after_progress", "waiting_peers", "local_limited"] {
         let mut sample = idle.clone();
         sample["stall"] = json!(reason);
         sample["verified"] = json!(8 << 20);
@@ -994,6 +994,7 @@ impl Session for Active {
             Some("no_useful_pieces") if self.running => State::Stalled(Stall::NoUsefulPieces),
             Some("after_progress") if self.running => State::Stalled(Stall::AfterProgress),
             Some("waiting_peers") if self.running => State::WaitingPeers,
+            Some("local_limited") if self.running => State::LocalLimited,
             _ => return Err(Error::Unconfirmed),
         };
         Ok(Sample {
