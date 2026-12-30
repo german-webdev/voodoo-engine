@@ -34,6 +34,7 @@ def phase(cmd, wd, variant, top, topic, files, seed, served, bad=None):
     guard()
     first = bad is None
     ports, events, requests, wire = set(), [], set(), []
+    referral = []
     done = Future()
     allowed = {("TCP", "connect", HOST, p) for p in (19082, 19203)}
     with ExitStack() as stack, ThreadPoolExecutor(2) as pool:
@@ -41,7 +42,7 @@ def phase(cmd, wd, variant, top, topic, files, seed, served, bad=None):
         peer = Referred(bind(stack, HOST, 19203), ports, events, first)
         # On restart, withhold the seed for the first two tracker replies.
         announce = pool.submit(tracker, http, done, topic, 19082, 19203, events,
-                               defer=0 if first else 2)
+                               defer=0 if first else 2, referral=referral)
         if first:
             transfer = pool.submit(serve_prefix, peer, topic, files[b"ve-large.bin"], wd, done, served)
             mode = "--cut-collision" if variant == "collision" else "--cut"
@@ -49,7 +50,8 @@ def phase(cmd, wd, variant, top, topic, files, seed, served, bad=None):
             transfer = pool.submit(seed, peer, done, top, files, wire, wd, "recheck", requests)
             mode = "--restore-"+("missing" if variant == "collision" else variant)
         try:
-            answer = observe([*cmd, mode], wd, allowed, ports, by_worker=[(allowed, ports)])
+            answer = observe([*cmd, mode], wd, allowed, ports, by_worker=[(allowed, ports)],
+                             not_before=(19203, referral))
         finally:
             done.set_result(True)
             announce.result()

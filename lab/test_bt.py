@@ -557,6 +557,31 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(read(b"\0\1\0\1"))
 
+    def test_referral_times(self):
+        from bt_network import timed_traces
+        from bt_windows import check_attempt
+        epoch = 621355968000000000
+        marker = [2_000_000_000]
+        call = 'connect(4<TCP:[9]>, {sin_port=htons(19203), sin_addr=inet_addr("127.0.0.1")}, 16) = 0'
+        late = "2.000001 "+call
+        traces = {4: [late], 7: ["1.000000 "+call.replace("19203", "19082")]}
+        timed_traces(traces, 19203, marker)
+        self.assertEqual(traces[4], [call])
+        check_attempt(epoch+20_000_001, marker)
+        for missing in ([], marker*2):
+            with self.assertRaises(ValueError):
+                timed_traces({4: [late]}, 19203, missing)
+            with self.assertRaises(ValueError):
+                check_attempt(epoch+20_000_001, missing)
+        for early in ("1.999999 "+call, "2.000000 "+call, call):
+            with self.assertRaises(ValueError):
+                timed_traces({4: [late], 8: [early]}, 19203, marker)
+        with self.assertRaises(ValueError):
+            timed_traces({4: [late]}, 19204, marker)
+        for ticks in (0, epoch+19_999_999, epoch+20_000_000):
+            with self.assertRaises(ValueError):
+                check_attempt(ticks, marker)
+
     def test_windows_failure_labels(self):
         from bt_windows import failure
         self.assertEqual(failure(b"detail: Missing socket creation ..."), "Missing socket creation")

@@ -5,7 +5,7 @@ from hashlib import sha1, sha256
 from pathlib import Path
 from struct import pack, unpack
 import tempfile
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 from urllib.parse import unquote_to_bytes
 
 from bt_generate import generate
@@ -17,7 +17,7 @@ from bt_wire import EXT, HEADER, HOST, SEED, bencode, compact, send, take
 from verify import blocks
 
 
-def tracker(listener, done, topic, port, peer, events, empty=False, *, defer=0):
+def tracker(listener, done, topic, port, peer, events, empty=False, *, defer=0, referral=None):
     refreshes = 0
     earliest = 0
     while not done.done():
@@ -66,7 +66,10 @@ def tracker(listener, done, topic, port, peer, events, empty=False, *, defer=0):
             body = bencode({b"interval": interval, b"peers": peers})
             if not defer and port == 19082 and peer == 19204 and event == b"started":
                 events.append("P2 referral")
-            sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body)
+            reply = b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)+body
+            if referral is not None and peers and event != b"stopped":
+                referral.append(time_ns())
+            sock.sendall(reply)
 
 
 @contextmanager
