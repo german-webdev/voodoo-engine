@@ -32,6 +32,26 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 exited(None, 123)
 
+    def test_perf_return_barriers(self):
+        from bt_outage import verify_retries
+        from bt_perf import report
+        self.assertEqual(verify_retries([2, 6, 14, 30]), 4)
+        with self.assertRaisesRegex(ValueError, "short retry interval"):
+            verify_retries([3.8, 6, 14, 30])
+        stamps = dict(launch=1, ready=10, add=100, announce=200, connect=300,
+                      payload=400, piece=450, first=6501, available=120_000_000_000)
+        for label, delta in zip(("reannounce", "reconnect", "resumed", "piece_back", "again",
+                                 "last", "finished", "checked"), range(2, 10)):
+            stamps[label] = stamps["available"] + delta*1000
+        for drain in (899_999, 900_000, 20_000_000):
+            data = (f"phase 0 1 1 2 3 6 10 30000010 60100010 {60100010+drain} "
+                    "phase 120000001 1 1 2 3 6 0 0 7 8 poll 1201 1 300").split()
+            if drain < 900_000:
+                self.assertEqual(report(stamps, data, True, 100, 200, 3, 5)["drain_us"], drain)
+            else:
+                with self.assertRaisesRegex(ValueError, "stall and release"):
+                    report(stamps, data, True, 100, 200, 3, 5)
+
     def test_perf_batches(self):
         from bt_perf import schedule, summarize
         runs = [entry for batch in ("base", "early", "late") for entry in schedule(batch)]

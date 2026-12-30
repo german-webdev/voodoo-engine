@@ -14,7 +14,7 @@ from urllib.parse import quote_from_bytes
 
 from bt_isolated import guard
 from bt_network import observe
-from bt_outage import PREFIX, connected, fixture
+from bt_outage import PREFIX, connected, fixture, verify_retries
 from bt_perf_watch import sample
 from bt_policy import tracker
 from bt_routes import Listener, bind
@@ -156,8 +156,7 @@ def drop(listener, wd, done, topic, data):
             require(peer[0] == HOST and not (wd/"released").exists(), "unexpected retry")
             listener.roles[0][1].add(peer[1])
             retries.append((monotonic_ns()-start)/NS)
-    require(len(retries) == 4 and all(offset-.1 <= actual < offset+2 for offset, actual in
-                                     zip((2, 6, 14, 30), retries)), "retry schedule")
+    verify_retries(retries)
     require((wd/"released").exists() and 120*NS <= monotonic_ns()-start < 121*NS, "return window")
     listener.times["available"] = monotonic_ns()
     (wd/"available").touch(exist_ok=False)
@@ -233,7 +232,7 @@ def report(times, answer, returning, cpu, rss, handles, observations):
         require(0 < ready <= selected <= grant <= discovery <= first <= end <= stop, "phase order")
         if returning and i == 0:
             require(first <= prefix and 29_000_000 <= stall-prefix < 31_000_000 and
-                    60_000_000 <= end-prefix < 61_000_000, "stall and release")
+                    60_000_000 <= end-prefix <= stop-prefix < 61_000_000, "stall and release")
             result.update(stall_us=stall-prefix, wait_us=end-prefix, drain_us=stop-end)
         else:
             require(not (prefix or stall), "unexpected stall")
