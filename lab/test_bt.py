@@ -18,6 +18,36 @@ from verify import bencode
 
 
 class Corpus(unittest.TestCase):
+    def test_perf_batches(self):
+        from bt_perf import schedule, summarize
+        runs = [entry for batch in ("base", "early", "late") for entry in schedule(batch)]
+        for mode, seconds in (("torrent", 10), ("magnet", 20), ("return", 15)):
+            samples = [n for key, n in runs if key == mode]
+            self.assertEqual([n for n in samples if n <= 0], [-1, 0]*(2 if mode == "return" else 1))
+            records = [(n, {"first_us": seconds*1_000_000}) for n in samples if n > 0]
+            self.assertEqual([n for n, _ in records], list(range(1, 21)))
+            self.assertTrue(summarize(records, mode)["within_limit"])
+            records[0][1]["first_us"] += 1
+            self.assertEqual(summarize(records, mode)["worst_us"], seconds*1_000_000+1)
+            self.assertTrue(summarize(records, mode)["within_limit"])
+            records[1][1]["first_us"] += 1
+            self.assertFalse(summarize(records, mode)["within_limit"])
+            for bad in (records[1:], records+[records[0]], records[:-1]+[records[0]]):
+                with self.assertRaises(ValueError):
+                    summarize(bad, mode)
+
+    def test_perf_clock_includes_observer(self):
+        from bt_perf import report
+        stamps = dict(launch=1, ready=10, add=100, announce=200, connect=300,
+                      payload=400, piece=450, first=6501, last=8000, finished=10000, checked=11000)
+        data = "phase 0 1 1 2 3 6 0 0 8 9 poll 14 1 300".split()
+        result = report(stamps, data, False, 100, 200, 3, 5)
+        self.assertEqual(result["first_us"], 7)
+        self.assertEqual(result["verified_us"], 6)
+        for changed in (dict(first=390), dict(first=5100), dict(checked=180_000_000_101)):
+            with self.assertRaises(ValueError):
+                report(dict(stamps, **changed), data, False, 100, 200, 3, 5)
+
     def test_discovery_consent(self):
         from bt_discovery import Discovery, V4, V6, parse_magnet, peer_list
         url = b"http://127.0.0.1:19082/announce"

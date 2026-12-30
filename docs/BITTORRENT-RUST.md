@@ -1,5 +1,7 @@
 # Rust libtorrent trial
 
+See the [PERF-07 trial](BITTORRENT-PERF.md) for separate first-piece measurements.
+
 [#31](https://github.com/german-webdev/voodoo-engine/issues/31) remains open. The [backend decision](BITTORRENT-DECISION.md) still gates integration. This is a lab-only implementation of [BtBackend and Session](../lab/src/bt.rs). No service, engine command, public API, package or release changes.
 
 ## Ownership
