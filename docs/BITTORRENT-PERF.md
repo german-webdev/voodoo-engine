@@ -84,3 +84,39 @@ pairs. Report the 19th ordered `first_us`, worst observation, failures, resource
 use and phase breakdown. The inclusive thresholds are 10 s for torrent, 20 s for
 magnet and 15 s after approved return. No comparison to another engine or
 production performance claim follows from these trials.
+
+## Repeated outages and queue turnover
+
+Run the separate `long` batch five times per format on each target using the
+same isolation checks as above. Each invocation is one 30-minute trial with
+one Rust owner. Record an ordinal and binary digests outside the fresh profile.
+Keep each invocation's result, including failures, separate from the short
+series. On Windows select `-PerfBatch long`. On Linux pass `long` as the final
+argument. Leave room for setup, trace processing and independent verification
+outside the 30-minute measurement.
+
+The peer advertises one new piece at a time for the first 48 MiB. It closes the
+connection only after the owner has confirmed the next 8 MiB boundary. The
+scheduled disconnects are 155, 455, 755, 1055, 1355 and 1655 seconds from Add.
+Require each within the following second. Each 120-second outage includes the
+four independently observed retries and the same stall and shutdown deadlines
+as the single return trial. The released slot must complete a fresh 768 KiB task
+via a separate tracker and peer before the first task gets permission to return.
+The final HAVE for each prefix is withheld until the scheduled time. Reject
+a queued announce earlier than 60 seconds after that time, independently of
+the release marker. This allows less than one second of skew relative to the
+observed disconnect. Check the queued bytes and prefix during every outage. Each new
+grant must verify more than the previous prefix. The final grant completes the
+remaining 16 MiB, rechecks and drains before the 30-minute boundary. Observe
+the idle owner through the end of the window, then independently verify all
+seven trees before acknowledging the owner and again after exit and witness
+shutdown. The network observer attributes traffic separately to the owner
+and each of the 13 workers.
+
+Report completed trials out of five, each failure and the worst observed
+permission-to-new-piece delay across the six returns per trial. Include the
+resource samples, missed polls and maximum scheduling delay. Preserve the
+per-cycle loss, release, queue transfer and recovery times. A failed trial
+cannot be replaced by a single successful cycle. This lab uses an explicit
+single-slot queue and exclusive temporary storage. It does not qualify the
+production scheduler or publication path.

@@ -47,11 +47,78 @@ impl Polls {
     }
 }
 
+pub enum Plan {
+    Clean,
+    Return,
+    Long,
+}
+
+fn queued(
+    backend: &mut Rasterbar,
+    limits: &Limits,
+    epoch: u64,
+    polls: &mut Polls,
+) -> Result<(), Error> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    File::open("second")
+        .and_then(|f| {
+            f.take(limits.metadata_bytes as u64 + 1)
+                .read_to_end(&mut raw)
+        })
+        .map_err(|_| Error::Storage)?;
+    let dir = std::env::current_dir()
+        .map_err(|_| Error::Storage)?
+        .join(format!("other-{epoch}"));
+    let manifest = backend.inspect(&raw, limits)?;
+    if manifest.private || manifest.files.len() != 1 || manifest.files[0].bytes != 3 << 18 {
+        return Err(Error::Invalid);
+    }
+    let mut session = backend.prepare(
+        &manifest,
+        Selection {
+            manifest: manifest.id,
+            files: vec![0],
+        },
+        Grant {
+            task: 1 + epoch,
+            epoch: 1,
+            staging_root: &dir,
+            resume: None,
+        },
+        Policy {
+            discovery: Discovery::Tracker(0),
+            transport: Transport::Tcp,
+            seed: Seed::Off,
+            upload_bytes_per_second: None,
+        },
+    )?;
+    session.run(1)?;
+    let began = Instant::now();
+    let mut due = began;
+    loop {
+        polls.next(&mut due);
+        let sample = session.sample()?;
+        if sample.uploaded != 0 || began.elapsed() > Duration::from_secs(40) {
+            return Err(Error::Unconfirmed);
+        }
+        match sample.state {
+            State::Running => {}
+            State::Verified if sample.verified_selected == 3 << 18 => break,
+            _ => return Err(Error::Unconfirmed),
+        }
+    }
+    session.pause()?;
+    session.recheck(&AtomicBool::new(false))?;
+    session.shutdown()?;
+    signal(&format!("queued-{epoch}"))
+}
+
 pub fn trial(
     backend: &mut Rasterbar,
     limits: &Limits,
     raw: &[u8],
-    returning: bool,
+    plan: Plan,
 ) -> Result<(), Error> {
     let cancel = AtomicBool::new(false);
     let discovery = Discovery::Tracker(0);
@@ -62,7 +129,21 @@ pub fn trial(
     signal("ready")?;
     wait("add", 10)?;
     let start = Instant::now();
-    for epoch in 1..=if returning { 2 } else { 1 } {
+    let breaks = match plan {
+        Plan::Clean => 0,
+        Plan::Return => 1,
+        Plan::Long => 6,
+    };
+    let long = matches!(plan, Plan::Long);
+    let deadline = Duration::from_secs(if long { 265 } else { 180 });
+    for epoch in 1..=breaks + 1 {
+        let marker = |name: &str| {
+            if long {
+                format!("{name}-{epoch}")
+            } else {
+                name.to_owned()
+            }
+        };
         let began = Instant::now();
         let manifest = if raw.starts_with(b"magnet:") {
             let uri = std::str::from_utf8(raw).map_err(|_| Error::Invalid)?;
@@ -103,23 +184,23 @@ pub fn trial(
         let mut first = None;
         let mut prefix = None;
         let mut stall = None;
-        let interrupt = returning && epoch == 1;
-        let baseline = if epoch == 1 { 0 } else { PREFIX };
+        let interrupt = epoch <= breaks;
+        let baseline = (epoch - 1) * PREFIX;
         loop {
             polls.next(&mut due);
             let sample = slot.sample()?;
-            if sample.uploaded != 0 || began.elapsed() > Duration::from_secs(180) {
+            if sample.uploaded != 0 || began.elapsed() > deadline {
                 return Err(Error::Unconfirmed);
             }
             if first.is_none() && sample.verified_selected > baseline {
                 first = Some(Instant::now());
-                signal(if epoch == 1 { "first" } else { "again" })?;
+                signal(&marker(if epoch == 1 { "first" } else { "again" }))?;
             }
-            if interrupt && sample.verified_selected == PREFIX && prefix.is_none() {
+            if interrupt && sample.verified_selected == baseline + PREFIX && prefix.is_none() {
                 prefix = Some(Instant::now());
-                signal("prefix")?;
+                signal(&marker("prefix"))?;
             }
-            if prefix.is_some() && sample.verified_selected != PREFIX {
+            if prefix.is_some() && sample.verified_selected != baseline + PREFIX {
                 return Err(Error::Unconfirmed);
             }
             match sample.state {
@@ -153,9 +234,16 @@ pub fn trial(
             began.elapsed().as_micros()
         );
         if interrupt {
-            signal("released")?;
-            wait("available", 80)?;
+            signal(&marker("released"))?;
+            if long {
+                queued(backend, limits, epoch, &mut polls)?;
+            }
+            wait(&marker("available"), 80)?;
         }
+    }
+    if long {
+        // Keep the owner available for post-drain observation through the full window.
+        std::thread::sleep(Duration::from_secs(1800).saturating_sub(start.elapsed()));
     }
     println!(
         "poll {} {} {}",

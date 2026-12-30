@@ -52,6 +52,84 @@ class Corpus(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "stall and release"):
                     report(stamps, data, True, 100, 200, 3, 5)
 
+    def test_long_late_change(self):
+        from bt_cycles import BREAKS, NAME, OTHER, verify_trees
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root/"payload").mkdir()
+            (root/"payload"/NAME).write_bytes(b"main")
+            for epoch in range(1, BREAKS+1):
+                queued = root/f"other-{epoch}"
+                queued.mkdir()
+                (queued/OTHER).write_bytes(b"queued")
+            verify_trees(root, b"main", b"queued")
+            (queued/OTHER).write_bytes(b"edited")
+            with self.assertRaisesRegex(ValueError, "verified bytes"):
+                verify_trees(root, b"main", b"queued")
+            (queued/OTHER).write_bytes(b"queued")
+            (queued/"extra").touch()
+            with self.assertRaisesRegex(ValueError, "verified tree"):
+                verify_trees(root, b"main", b"queued")
+
+    def test_long_cycle_evidence(self):
+        from bt_cycles import offset, report
+        from bt_perf import NS, schedule
+        self.assertEqual(schedule("long"), [("cycles", 1)])
+        self.assertEqual([offset(i)//NS for i in range(1, 7)], list(range(155, 1800, 300)))
+        with self.assertRaises(ValueError):
+            offset(7)
+        times = dict(add=0, finished=1800*NS, checked=1801*NS)
+        phases, answer = [], []
+        allowed = 0
+        for i in range(7):
+            lost = offset(i+1) if i < 6 else 1780*NS
+            phases.append(dict(allowed=allowed, announce=allowed+10, connect=allowed+20,
+                               payload=allowed+30, piece=allowed+40, last=lost-1, lost=lost,
+                               sent=set(range(i*512*16384, (i+1)*512*16384 if i < 6 else 64 << 20, 16384))))
+            times[f"again-{i+1}" if i else "first-1"] = allowed+NS
+            answer.extend(f"phase {allowed//1000} 1 2 3 4 1000000".split())
+            if i < 6:
+                delta = (lost-allowed)//1000
+                answer.extend(str(delta+t) for t in (0, 30000000, 60000000, 60100000))
+                phases.append(dict(announce=lost+61*NS, connect=lost+62*NS, payload=lost+63*NS,
+                                   piece=lost+64*NS, last=lost+65*NS, sent=set(range(0, 3 << 18, 16384))))
+                allowed = lost+120*NS
+            else:
+                answer.extend("0 0 4000000 5000000".split())
+        answer.extend("poll 28300 1 400".split())
+        def check():
+            return report(answer, times, phases, (100, 200, 3, 5))
+        result = check()
+        self.assertEqual(result["worst_us"], 1000000)
+        self.assertEqual(result["allowed_7_us"], 1775000000)
+        self.assertEqual(result["grant_2_us"], 1)
+        self.assertEqual(result["stall_1_us"], 30000000)
+        answer[12] = "0"
+        with self.assertRaisesRegex(ValueError, "owner order"):
+            check()
+        answer[12] = str(phases[2]["allowed"]//1000)
+        times["checked"] = 1799*NS
+        with self.assertRaisesRegex(ValueError, "verification order"):
+            check()
+        times["checked"] = 1801*NS
+        times["finished"] -= 1
+        with self.assertRaisesRegex(ValueError, "duration"):
+            check()
+        times["finished"] += 1
+        original = phases[1].copy()
+        fields = ("announce", "connect", "payload", "piece", "last")
+        for seconds, label in enumerate(fields, 1):
+            phases[1][label] = phases[0]["lost"]+seconds*NS
+        with self.assertRaisesRegex(ValueError, "queue handoff"):
+            check()
+        phases[1] = original
+        phases[1]["last"] = phases[2]["allowed"]
+        with self.assertRaisesRegex(ValueError, "queue handoff"):
+            check()
+        phases[1]["sent"].remove(0)
+        with self.assertRaisesRegex(ValueError, "phase evidence"):
+            check()
+
     def test_perf_batches(self):
         from bt_perf import schedule, summarize
         runs = [entry for batch in ("base", "early", "late") for entry in schedule(batch)]

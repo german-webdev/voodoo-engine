@@ -117,8 +117,13 @@ fn trial() -> Result<(), Error> {
             which @ ("--cut" | "--cut-collision" | "--restore-build" | "--restore-path"
             | "--restore-missing"),
         ) => return recovery::trial(&mut backend, &limits, &raw, which),
-        Some(which @ ("--perf" | "--perf-return")) => {
-            return perf::trial(&mut backend, &limits, &raw, which == "--perf-return");
+        Some(which @ ("--perf" | "--perf-return" | "--perf-long")) => {
+            let plan = match which {
+                "--perf-long" => perf::Plan::Long,
+                "--perf-return" => perf::Plan::Return,
+                _ => perf::Plan::Clean,
+            };
+            return perf::trial(&mut backend, &limits, &raw, plan);
         }
         Some("--idle") => return outage::idle(&mut backend, &limits, &raw),
         Some(
