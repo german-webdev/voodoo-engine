@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from select import select
 from shutil import disk_usage
-from struct import unpack
+from struct import pack, unpack
 import tempfile
 from time import monotonic, sleep
 
@@ -35,6 +35,7 @@ class Witness(Listener):
         super().__init__(bind(stack, HOST, port), roles[role][1], HOST)
         self.wd, self.roles, self.role = wd, roles, role
         self.events, self.port, self.timer = events, port, timer
+        self.sharing = False
 
     def accept(self):
         conn, peer = self.sock.accept()
@@ -59,7 +60,8 @@ class Witness(Listener):
                 role = 0
             if self.port in (19203, 19204):
                 require(len(self.events) == 2*role+1 and self.events[-1] ==
-                        (19082+int(role == 1), b"started", 0), "peer before tracker")
+                        (19082+int(role == 1), b"started", B if self.sharing and role == 2 else 0),
+                        "peer before tracker")
             self.roles[role][1].add(peer[1])
             return conn, peer
         except Exception:
@@ -114,14 +116,93 @@ def exhaust(filler, wd):
     require(disk_usage(filler.parent).free < B, "disk pressure not reached")
 
 
-def serve_prefix(listener, topic, data, wd, done, served):
+def exchange_block(sock, data, events, messages, *, resumed):
+    """Require one upload before advertising any further pieces."""
+    offsets = set()
+    offered = unchoked = requested = False
+    # The returning peer has none of the first 32 verified pieces.
+    send(sock, b"\5"+(bytes(32) if resumed else b"\x80"+bytes(31)))
+    send(sock, b"\1")
+    send(sock, b"\2")
+    for msg in messages:
+        if msg[:1] == b"\6":
+            i, start, n = unpack("!III", msg[1:])
+            require(not resumed and i == 0 and start < P and start%B == 0 and n == B
+                    and start not in offsets, "unexpected initial block")
+            offsets.add(start)
+            send(sock, b"\7"+msg[1:9]+data[start:start+n])
+            events.append("block")
+        elif msg == b"\1":
+            unchoked = True
+        elif msg == b"\4"+bytes(4) or (resumed and msg == b"\5"+b"\xff"*4+bytes(28)):
+            offered = True
+        elif msg[:1] == b"\7":
+            require(requested and msg == b"\7"+bytes(8)+data[:B] and
+                    len(offsets) == (0 if resumed else P//B), "unverified upload")
+            return
+        if offered and unchoked and not requested:
+            send(sock, b"\6"+pack("!III", 0, 0, B))
+            requested = True
+    raise ValueError("missing upload")
+
+
+def share_return(listener, topic, data, wd, events, requested):
+    from bt_admission import frames
+    sent = set()
+    for final in (False, True):
+        with hello(listener, topic, False) as sock:
+            messages = frames(sock, events)
+            if final:
+                send(sock, b"\5"+bytes(31)+b"\1")
+                send(sock, b"\1")
+                send(sock, b"\2")
+            else:
+                exchange_block(sock, data, events, messages, resumed=True)
+                for i in range(PREFIX//P, 256):
+                    send(sock, b"\4"+pack("!I", i))
+            challenged = False
+            for msg in messages:
+                require(msg[:1] != b"\7" and (not final or msg != b"\1"), "late upload")
+                if not final and msg[:1] == b"\4":
+                    require(unpack("!I", msg[1:])[0] < PREFIX//P, "redundant availability")
+                if msg[:1] != b"\6":
+                    continue
+                i, start, n = unpack("!III", msg[1:])
+                offset = i*P+start
+                require(PREFIX//P <= i < 256 and (i == 255) == final and n == B and start < P
+                        and start%B == 0 and offset not in sent, "reservation or duplicate")
+                sent.add(offset)
+                requested.add(i)
+                send(sock, b"\7"+msg[1:9]+data[offset:offset+n])
+                events.append("block")
+                if final and len(sent)*B == len(data)-PREFIX:
+                    deadline = monotonic()+6
+                    while not (wd/"verified").exists():
+                        require(monotonic() < deadline, "missing final verification")
+                        sleep(.005)
+                    send(sock, b"\6"+pack("!III", 0, 0, B))
+                    challenged = True
+            require(challenged == final and len(sent)*B == len(data)-PREFIX-(0 if final else P),
+                    "missing cutoff")
+
+
+def serve_prefix(listener, topic, data, wd, done, served, *, sharing=False):
     from bt_admission import frames
     offsets = set()
     with hello(listener, topic, False) as sock:
-        send(sock, b"\5"+b"\xff"*32)
-        send(sock, b"\1")
-        for message in frames(sock, []):
-            require(message[:1] not in (b"\1", b"\7"), "unexpected upload")
+        events = []
+        messages = frames(sock, events)
+        if sharing:
+            exchange_block(sock, data, events, messages, resumed=False)
+            offsets.update(range(0, P, B))
+            served.add(0)
+            for i in range(1, PREFIX//P):
+                send(sock, b"\4"+pack("!I", i))
+        else:
+            send(sock, b"\5"+b"\xff"*32)
+            send(sock, b"\1")
+        for message in messages:
+            require(message[:1] != b"\7" and (sharing or message != b"\1"), "unexpected upload")
             if message[:1] != b"\6":
                 continue
             index, start, n = unpack("!III", message[1:])
@@ -148,7 +229,7 @@ def serve_prefix(listener, topic, data, wd, done, served):
 
 
 def interrupt(listener, topic, data, wd, done, served, case, payload):
-    last_send = serve_prefix(listener, topic, data, wd, done, served)
+    last_send = serve_prefix(listener, topic, data, wd, done, served, sharing=listener.sharing)
     start = monotonic()
     if case == "Timer":
         listener.timer["ready"] = start+120
@@ -180,7 +261,7 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
         conn.close()
         retries.append(monotonic()-start)
     require(stalled is not None and released is not None, "missing release")
-    if case in ("Outage", "Timer"):
+    if case in ("Outage", "Timer", "Share"):
         require(60 <= released < 61, "release timing")
     else:
         require(imposed is not None and 40 <= released < 43, "intervention timing")
@@ -197,7 +278,7 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
             require(disk_usage(payload).free >= 64 << 20, "credit not restored")
     if case != "Timer":
         (wd/"resume").touch(exist_ok=False)
-    if case == "Outage":
+    if case in ("Outage", "Share"):
         (wd/"available").touch(exist_ok=False)
     require(len(retries) == 4 and all(offset-.1 <= actual < offset+2 for offset, actual in
                                      zip((2, 6, 14, 30), retries)), f"retry schedule {retries}")
@@ -207,7 +288,7 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
 
 
 def trial(cmd, inputs, seed, kind, case="Outage"):
-    require(case in ("Outage", "Pause", "Disk", "Timer"), "unknown outage case")
+    require(case in ("Outage", "Pause", "Disk", "Timer", "Share"), "unknown outage case")
     guard()
     name, other = "ve-large.bin", "ve-policy.bin"
     large = expected(inputs, name)
@@ -228,6 +309,8 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
             scratch_volume(volume, wd)
             root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=volume)))
             options = ["--outage-disk", str(root/"payload")]
+        elif case == "Share":
+            options = ["--outage-share"]
         elif case == "Pause":
             options = ["--outage-pause"]
         (root/"payload").mkdir()
@@ -239,9 +322,14 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         done, events, jobs = Future(), [], []
         served, requested, resumed, transferred = set(), set(), [], []
         listener = Witness(stack, 19203, wd, roles, 0, events, timer)
+        listener.sharing = case in ("Share", "Disk")
+
         def outage():
             retries = interrupt(listener, topic, large[name.encode()], wd, done, served, case, root/"payload")
-            seed(listener, done, main, large, resumed, wd, "recheck", requested)
+            if listener.sharing:
+                share_return(listener, topic, large[name.encode()], wd, resumed, requested)
+            else:
+                seed(listener, done, main, large, resumed, wd, "recheck", requested)
             return retries
         recovery = pool.submit(outage)
         try:
@@ -257,8 +345,10 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
             for job in jobs:
                 job.result()
             retries = recovery.result()
-        require(events == [(port, event, 0) for port in (19082, 19083, 19082)
-                           for event in (b"started", b"stopped")], "slot announce order")
+        sent = B if listener.sharing else 0
+        require(events == [(19082, b"started", 0), (19082, b"stopped", sent),
+                           (19083, b"started", 0), (19083, b"stopped", 0),
+                           (19082, b"started", sent), (19082, b"stopped", 2*sent)], "slot announce order")
         require(len(served) == PREFIX//P and requested == set(range((64 << 20)//P))-served
                 and resumed.count("block")*B == (64 << 20)-PREFIX
                 and transferred.count("block")*B == 3*P, "recovery requests")
@@ -271,7 +361,7 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
             require(not (wd/"available").exists() and not (wd/"resume").exists()
                     and timer[19082] <= timer[19203], "timer received a wakeup")
             print("Timer return", kind, "ms", int(timer[19082]*1000), int(timer[19203]*1000), flush=True)
-        automatic = case in ("Outage", "Timer")
+        automatic = case in ("Outage", "Timer", "Share")
         lower, upper = (60000, 61000) if automatic else (40000, 43000)
         require(29000 <= stall < 31000 and lower <= waiting <= waiting+drain < upper
                 and total >= (120000 if automatic else 122000), "outage thresholds")
@@ -286,3 +376,4 @@ def suite(cmd, inputs, seed):
         trial(cmd, inputs, seed, kind)
         trial(cmd, inputs, seed, kind, "Pause")
         trial(cmd, inputs, seed, kind, "Timer")
+        trial(cmd, inputs, seed, kind, "Share")

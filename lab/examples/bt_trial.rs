@@ -116,8 +116,11 @@ fn trial() -> Result<(), Error> {
             | "--restore-missing"),
         ) => return recovery::trial(&mut backend, &limits, &raw, which),
         Some("--idle") => return outage::idle(&mut backend, &limits, &raw),
-        Some("--outage" | "--outage-pause" | "--outage-disk" | "--outage-timer") => {
+        Some(
+            "--outage" | "--outage-share" | "--outage-pause" | "--outage-disk" | "--outage-timer",
+        ) => {
             let case = match mode.as_deref().and_then(|p| p.to_str()) {
+                Some("--outage-share") => outage::Case::Share,
                 Some("--outage-timer") => outage::Case::Timer,
                 Some("--outage-pause") => outage::Case::Pause,
                 Some("--outage-disk") => outage::Case::Disk(args.next().ok_or(Error::Invalid)?),

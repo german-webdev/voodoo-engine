@@ -557,6 +557,58 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(read(b"\0\1\0\1"))
 
+    def test_pressure_keeps_nonzero_native_upload_frozen(self):
+        from bt_worker import serve
+        from types import SimpleNamespace
+        block = 16384
+        admitted = Mock(v2_topic=False, tiers=[])
+        admitted.layout = SimpleNamespace(v1=bytes(20), private=False, piece=block,
+                                          files=[SimpleNamespace(size=3*block, path=["file"])])
+        source = Mock(private_pair=False, targets=[], uploaded=0, total=3*block)
+        source.start.return_value = ("127.0.0.1", 19203)
+        lt, session, handle = Mock(), Mock(), Mock()
+        lt.torrent_flags.paused = 1
+        status = handle.status.return_value
+        status.errc.value.return_value = 0
+        status.flags, status.num_peers, status.is_finished = 0, 0, False
+        status.total_payload_upload = block
+        handle.get_file_priorities.return_value = [1]
+        handle.have_piece.return_value = False
+        handle.piece_priority.return_value = 0
+        handle.file_progress.return_value = [block]
+
+        def drain(*args):
+            status.flags = lt.torrent_flags.paused
+            return status.total_payload_upload
+
+        sample = dict(op="sample", files=[0])
+        with tempfile.TemporaryDirectory() as work:
+            commands = [dict(op="prepare", root=work, route=0, transport="tcp", rate=block, carry=None),
+                        dict(op="run", files=[0], identity=[]), sample, sample, dict(op="shutdown")]
+            with (patch("bt_worker.binding", return_value=lt),
+                  patch("bt_worker.Discovery", return_value=source),
+                  patch("bt_worker.open_handle", return_value=(session, handle, [0], 1)),
+                  patch("bt_worker.select", return_value=[1]),
+                  patch("bt_worker.disk_usage", side_effect=[Mock(free=block), Mock(free=0)]),
+                  patch("bt_worker.pause_and_flush", side_effect=drain) as pause,
+                  patch("bt_worker.receive", side_effect=commands),
+                  patch("bt_worker.reply") as replies):
+                serve(admitted)
+        pause.assert_called_once()
+        self.assertEqual(status.total_payload_upload, block)
+        self.assertEqual([call.kwargs for call in replies.call_args_list if "stall" in call.kwargs],
+                         [dict(verified=block, peers=0, uploaded=block, done=False, stall="local_limited")]*2)
+        self.assertEqual(source.uploaded, block)
+
+    def test_carried_upload(self):
+        from bt_worker import carried_upload
+        staging = "a"*64
+        self.assertEqual(carried_upload([16384, staging], staging), 16384)
+        for bad in ([16384, "b"*64], [True, staging], [-1, staging], [1 << 64, staging],
+                    [0], [1, staging, 3], {}):
+            with self.assertRaises(ValueError):
+                carried_upload(bad, staging)
+
     def test_referral_times(self):
         from bt_network import timed_traces
         from bt_windows import check_attempt

@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 use ve_lab::{bt::*, rasterbar::Rasterbar};
 
 const PREFIX: u64 = 8 << 20;
+const BLOCK: u64 = 16_384;
 
 pub enum Case {
     Loss,
     Timer,
+    Share,
     Pause,
     Disk(PathBuf),
 }
@@ -49,7 +51,11 @@ fn acquire(
             discovery: Discovery::Tracker(0),
             transport: Transport::Tcp,
             seed: Seed::Off,
-            upload_bytes_per_second: None,
+            upload_bytes_per_second: if task == 1 && matches!(case, Case::Share | Case::Disk(_)) {
+                std::num::NonZeroU64::new(1 << 20)
+            } else {
+                None
+            },
         },
     )
 }
@@ -62,11 +68,14 @@ fn tick(start: Instant, seconds: u64) -> Result<(), Error> {
     Ok(())
 }
 
-fn finish(mut session: Box<dyn Session>, previous: u64) -> Result<Instant, Error> {
+fn finish(mut session: Box<dyn Session>, previous: u64, sharing: bool) -> Result<Instant, Error> {
     let start = Instant::now();
     let mut first = None;
     loop {
         let sample = session.sample()?;
+        if sharing && !(BLOCK..=2 * BLOCK).contains(&sample.uploaded) {
+            return Err(Error::Unconfirmed);
+        }
         if sample.verified_selected > previous {
             first.get_or_insert_with(Instant::now);
         }
@@ -74,6 +83,14 @@ fn finish(mut session: Box<dyn Session>, previous: u64) -> Result<Instant, Error
             break;
         }
         tick(start, 45)?;
+    }
+    if sharing {
+        File::create_new("verified").map_err(|_| Error::Storage)?;
+        std::thread::sleep(Duration::from_secs(1));
+        let sample = session.sample()?;
+        if sample.uploaded != 2 * BLOCK || !matches!(sample.state, State::Verified) {
+            return Err(Error::Unconfirmed);
+        }
     }
     session.pause()?;
     session.recheck(&AtomicBool::new(false))?;
@@ -112,7 +129,7 @@ pub fn idle(backend: &mut Rasterbar, limits: &Limits, input: &[u8]) -> Result<()
         }
         slot.run(1)?;
     }
-    finish(slot, 0)?;
+    finish(slot, 0, false)?;
     println!("idle {reason} {elapsed}");
     Ok(())
 }
@@ -133,18 +150,22 @@ pub fn trial(
     let mut slot = acquire(backend, limits, input, 1, 1, &case)?;
     slot.run(1)?;
     let start = Instant::now();
+    let sharing = matches!(case, Case::Share | Case::Disk(_));
+    let expected_upload = if sharing { BLOCK } else { 0 };
     let mut prefix = None;
     let mut stalled = None;
     loop {
         let sample = slot.sample()?;
         if sample.verified_selected == PREFIX && prefix.is_none() {
-            if sample.peers != 1 {
+            if sample.peers != 1 || sample.uploaded != expected_upload {
                 return Err(Error::Unconfirmed);
             }
             prefix = Some(Instant::now());
             File::create_new("prefix").map_err(|_| Error::Storage)?;
         }
-        if prefix.is_some() && sample.verified_selected != PREFIX {
+        if prefix.is_some()
+            && (sample.verified_selected != PREFIX || sample.uploaded != expected_upload)
+        {
             return Err(Error::Unconfirmed);
         }
         match sample.state {
@@ -163,11 +184,23 @@ pub fn trial(
                 }
             }
             State::WaitingPeers
-                if stalled.is_some() && matches!(case, Case::Loss | Case::Timer) =>
+                if stalled.is_some() && matches!(case, Case::Loss | Case::Timer | Case::Share) =>
             {
                 break;
             }
-            State::LocalLimited if stalled.is_some() && matches!(case, Case::Disk(_)) => break,
+            State::LocalLimited if stalled.is_some() && matches!(case, Case::Disk(_)) => {
+                // Poll the same paused handle again before the owner explicitly drains it.
+                tick(start, 85)?;
+                let again = slot.sample()?;
+                if !matches!(again.state, State::LocalLimited)
+                    || again.peers != 0
+                    || again.uploaded != BLOCK
+                    || again.verified_selected != PREFIX
+                {
+                    return Err(Error::Unconfirmed);
+                }
+                break;
+            }
             _ => return Err(Error::Unconfirmed),
         }
         tick(start, 85)?;
@@ -178,8 +211,8 @@ pub fn trial(
     let paused = slot.sample()?;
     if !matches!(paused.state, State::Paused)
         || paused.peers != 0
-        || paused.verified_selected != PREFIX
-        || paused.uploaded != 0
+        || (!sharing && paused.verified_selected != PREFIX)
+        || paused.uploaded != expected_upload
     {
         return Err(Error::Unconfirmed);
     }
@@ -193,7 +226,7 @@ pub fn trial(
     let handed = Instant::now();
     slot = acquire(backend, limits, &second, 2, 1, &case)?;
     slot.run(1)?;
-    finish(slot, 0)?;
+    finish(slot, 0, false)?;
     File::create_new("finished").map_err(|_| Error::Storage)?;
 
     if matches!(case, Case::Timer) {
@@ -210,7 +243,7 @@ pub fn trial(
             tick(prefix, 125)?;
         }
         // A referral cannot clear a user pause or restore disk credit.
-        if !matches!(case, Case::Loss) {
+        if !matches!(case, Case::Loss | Case::Share) {
             while !Path::new("resume")
                 .try_exists()
                 .map_err(|_| Error::Storage)?
@@ -225,7 +258,7 @@ pub fn trial(
     let granted = Instant::now();
     slot.run(2)?;
     let discovered = Instant::now();
-    let first = finish(slot, PREFIX)?;
+    let first = finish(slot, PREFIX, sharing)?;
     println!(
         "outage {} {} {} {} {} {} {}",
         (stalled.ok_or(Error::Unconfirmed)? - prefix).as_millis(),

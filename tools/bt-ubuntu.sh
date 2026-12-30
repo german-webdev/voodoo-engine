@@ -3,7 +3,7 @@
 set -euo pipefail
 test "$(id -u)" != 0
 outage=0
-variants=(Outage Pause Timer)
+variants=(Outage Pause Timer Share)
 scratch=
 if (( $# )); then
     test "$#" = 1 && test "$1" = --outage || exit 2
