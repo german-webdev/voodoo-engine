@@ -1,6 +1,8 @@
 //! One trial owned by Rust. Only launch via the isolated supervisor.
 #[path = "bt_trial/outage.rs"]
 mod outage;
+#[path = "bt_trial/perf.rs"]
+mod perf;
 #[path = "bt_trial/privacy.rs"]
 mod privacy;
 #[path = "bt_trial/recovery.rs"]
@@ -115,6 +117,9 @@ fn trial() -> Result<(), Error> {
             which @ ("--cut" | "--cut-collision" | "--restore-build" | "--restore-path"
             | "--restore-missing"),
         ) => return recovery::trial(&mut backend, &limits, &raw, which),
+        Some(which @ ("--perf" | "--perf-return")) => {
+            return perf::trial(&mut backend, &limits, &raw, which == "--perf-return");
+        }
         Some("--idle") => return outage::idle(&mut backend, &limits, &raw),
         Some(
             "--outage" | "--outage-share" | "--outage-pause" | "--outage-disk" | "--outage-timer",

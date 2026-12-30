@@ -280,6 +280,10 @@ def interrupt(listener, topic, data, wd, done, served, case, payload):
         (wd/"resume").touch(exist_ok=False)
     if case in ("Outage", "Share"):
         (wd/"available").touch(exist_ok=False)
+    return verify_retries(retries)
+
+
+def verify_retries(retries):
     require(len(retries) == 4 and all(offset-.1 <= actual < offset+2 for offset, actual in
                                      zip((2, 6, 14, 30), retries)), f"retry schedule {retries}")
     for delay, before, actual in zip((2, 4, 8, 16), [0, *retries[:-1]], retries):

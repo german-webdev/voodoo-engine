@@ -4,9 +4,12 @@ param(
     [Parameter(Mandatory)][Guid]$VMId,
     [Parameter(Mandatory)][PSCredential]$Credential,
     [Parameter(Mandatory)][string]$Kit,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SHA256
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SHA256,
+    [ValidateSet('v1', 'v2', 'hybrid')][string]$PerfKind,
+    [ValidateSet('probe', 'base', 'early', 'late')][string]$PerfBatch
 )
 $ErrorActionPreference = 'Stop'
+if ([bool]$PerfKind -ne [bool]$PerfBatch) { throw 'Supply both PERF-07 arguments' }
 function Assert-DisconnectedGuest {
     $vm = Get-VM -Id $VMId
     if ($vm.State -ne 'Running' -or @(Get-VMNetworkAdapter -VM $vm).Count -ne 0) {
@@ -25,8 +28,8 @@ try {
     if ($dir -notmatch '^C:\\VE31-[a-f0-9]{32}$') { throw 'Unexpected guest directory' }
     Copy-Item -ToSession $session -LiteralPath $Kit -Destination "$dir\lab.zip"
     Assert-DisconnectedGuest
-    Invoke-Command -Session $session -ArgumentList $dir,$SHA256 -ScriptBlock {
-        param($dir, $digest)
+    Invoke-Command -Session $session -ArgumentList $dir,$SHA256,$PerfKind,$PerfBatch -ScriptBlock {
+        param($dir, $digest, $kind, $batch)
         $ErrorActionPreference = 'Stop'
         $os = Get-CimInstance Win32_OperatingSystem
         $machine = Get-CimInstance Win32_ComputerSystem
@@ -53,6 +56,19 @@ try {
         Invoke-TrialPython 'observer' 'lab/test_bt.py'
         Invoke-TrialPython 'strict' 'lab/test_bt_strict.py'
         $env:VE_BT_GUEST = 'isolated'
+        if ($batch) {
+            Invoke-TrialPython 'performance' "lab/bt_perf.py wheel runtime/bt_trial.exe $kind $batch"
+            $report = Get-Content -LiteralPath .\performance.out
+            $count = @{probe = 3; base = 44; early = 12; late = 12}[$batch]
+            $samples = @($report -cmatch "^B-A sample $kind $batch (torrent|magnet|return) -?[0-9]+ \{[a-z0-9_\x22,:]+\}$")
+            if (@($report -match ' observed \d+ destinations$').Count -ne 4 -or
+                $samples.Count -ne $count -or $report[-1] -cne "B-A complete $kind $batch $count") {
+                throw 'Incomplete PERF-07 batch'
+            }
+            $samples
+            $report[-1]
+            return
+        }
         $env:VE_BT_OUTAGE = '1'
         # Create a new fixed image inside this disposable guest only. Select
         # storage through that image object, never by drive letter or disk order.
@@ -143,6 +159,7 @@ try {
             @($report -match ' refused$').Count -ne 17) { throw 'Incomplete trial' }
     }
     Assert-DisconnectedGuest
+    if ($PerfBatch) { return }
     'Privacy lab passed 120 seconds of silence and 3 concurrent transfers'
     'Read-only lab passed 16 seed trials'
     'Tracker wait passed 3 empty-list trials'
