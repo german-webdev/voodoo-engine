@@ -163,6 +163,8 @@ def share_return(listener, topic, data, wd, events, requested):
             challenged = False
             for msg in messages:
                 require(msg[:1] != b"\7" and (not final or msg != b"\1"), "late upload")
+                if not final and msg[:1] == b"\4":
+                    require(unpack("!I", msg[1:])[0] < PREFIX//P, "redundant availability")
                 if msg[:1] != b"\6":
                     continue
                 i, start, n = unpack("!III", msg[1:])

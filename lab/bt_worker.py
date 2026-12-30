@@ -298,6 +298,10 @@ def serve(admitted):
     scanning = None
     checked = False
     try:
+        if carry is not None:
+            # Do not echo HAVE for pieces the returning peer already advertised.
+            # The uploading handle is retired as soon as the reservation is reached.
+            session.apply_settings(dict(send_redundant_have=False))
         if history is not None:
             # Reopen the private staging data offline. No endpoint or resume blob
             # is passed to the native handle. A mismatch cannot start a download.

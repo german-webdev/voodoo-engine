@@ -78,6 +78,8 @@ Version 7 adds the staging directory identity to the private prepare acknowledge
 
 Repeat this profile with storage exhaustion in `--outage-disk`. Require a second `LocalLimited` sample before draining. The paused native handle still exposes its counters, so freeze the cumulative count at the first pressure pause. Both samples and the stopped announce must retain exactly 16 KiB.
 
+Two Windows 11 attempts ended with a connection reset during the handoff. A focused reproduction recorded 3,568 blocks delivered before the reserved piece and five trailing bytes of an incomplete message. Those bytes alone do not identify the message. Disable redundant HAVE notifications on the returning upload handle and check that newly offered pieces are never echoed. Keep rejecting incomplete frames on reset.
+
 The synthetic peer offers piece zero first. Verify one 16 KiB block uploaded before serving the rest of the 8 MiB prefix. On return require that same block from the rechecked file before offering any additional pieces. The tracker must see exactly 0 and 16 KiB for the first start and stop, 0 for the queued task, then 16 and 32 KiB for the returning task. Verify that only a separate zero-slot connection can fetch the final piece. Challenge it after verified completion and reject any unchoke or upload. Require exact payloads, the original retry schedule and per-worker observation. This is a functional check. It measures neither sustained bandwidth nor PERF-07.
 
 ## Recovery across owner exit
