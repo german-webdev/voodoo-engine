@@ -308,6 +308,7 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
         if case == "Timer":
             timer = {}
             options = ["--outage-timer"]
+            cmd = [*cmd[:2], str(Path(__file__).with_name("bt_retry_gap.py")), cmd[3]]
         elif case == "Disk":
             volume = Path(os.environ["VE_BT_SCRATCH"])
             scratch_volume(volume, wd)
@@ -362,6 +363,8 @@ def trial(cmd, inputs, seed, kind, case="Outage"):
                 "missing outage timings")
         stall, waiting, drain, grant, discovery, piece, total = map(int, answer[1:])
         if timer is not None:
+            gap = int((wd/"retry-gap").read_text(encoding="ascii"))
+            require(gap >= 2_500_000_000, "missing delayed eviction")
             require(not (wd/"available").exists() and not (wd/"resume").exists()
                     and timer[19082] <= timer[19203], "timer received a wakeup")
             print("Timer return", kind, "ms", int(timer[19082]*1000), int(timer[19203]*1000), flush=True)
