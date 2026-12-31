@@ -308,6 +308,24 @@ class Corpus(unittest.TestCase):
         self.assertEqual(clock.sample(30, False, 0, 100, 100), "after_progress")
         self.assertEqual(clock.sample(60, False, 0, 100, 100), "waiting_peers")
 
+    def test_native_retry_policy(self):
+        from bt_worker import Outage
+        clock = Outage()
+        native = Mock()
+        blocked, allowed = Mock(), Mock()
+        native.lt.ip_filter.side_effect = (blocked, allowed)
+        clock.arm(native.lt, native.session, native.handle, "127.0.0.1")
+        native.session.apply_settings.assert_called_once_with(
+            dict(close_redundant_connections=False, min_reconnect_time=120))
+        native.handle.set_flags.assert_called_once_with(native.lt.torrent_flags.apply_ip_filter)
+        blocked.add_rule.assert_called_once_with("127.0.0.1", "127.0.0.1", 1)
+        self.assertEqual([call.args for call in native.session.set_ip_filter.call_args_list],
+                         [(blocked,), (allowed,)])
+        native.lt.ip_filter.side_effect = (blocked,)
+        clock.disconnected(native.lt, native.session, "127.0.0.1")
+        self.assertEqual(native.session.set_ip_filter.call_count, 3)
+        native.session.set_ip_filter.assert_called_with(blocked)
+
     def test_outage_clocks(self):
         from bt_worker import Outage
         clock = Outage()

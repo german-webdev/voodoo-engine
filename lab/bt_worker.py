@@ -116,6 +116,27 @@ class Outage:
         self.last_block = self.last_piece = self.absent = None
         self.retry = self.attempt = 0
 
+    @staticmethod
+    def block(lt, session, host):
+        blocked = lt.ip_filter()
+        blocked.add_rule(host, host, 1)
+        session.set_ip_filter(blocked)
+
+    def arm(self, lt, session, handle, host):
+        # The native peer scan runs independently of the owner's next poll.
+        # Keep a disconnected entry ineligible past the 60 s slot deadline.
+        # A permitted probe queues a fresh candidate after explicit eviction.
+        session.apply_settings(dict(close_redundant_connections=False, min_reconnect_time=120))
+        handle.set_flags(lt.torrent_flags.apply_ip_filter)
+        self.reset_candidates(lt, session, host)
+
+    def reset_candidates(self, lt, session, host):
+        self.block(lt, session, host)
+        session.set_ip_filter(lt.ip_filter())
+
+    def disconnected(self, lt, session, host):
+        self.block(lt, session, host)
+
     def sample(self, now, checking, peers, useful, verified, *, offered=False):
         if checking:
             self.last_block = self.absent = None
@@ -167,7 +188,7 @@ def carried_upload(carry, staging_id):
     return carry[0]
 
 
-def serve(admitted):
+def serve(admitted, outage_type=Outage):
     msg = receive()
     if msg["op"] == "shutdown":
         reply()
@@ -258,6 +279,8 @@ def serve(admitted):
             peer = source.start(downloaded)
         session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
         apply_selection()
+        if outage is not None:
+            outage.arm(lt, session, handle, host)
         handle.resume()
         connect(peer)
 
@@ -354,12 +377,10 @@ def serve(admitted):
                     restore_upload()
                     resume_upload = False
                 wait_empty = type(route) is int and not layout.private and transport == "tcp"
-                outage = Outage() if wait_empty and limits is None and len(layout.files) == 1 else None
+                outage = outage_type() if wait_empty and limits is None and len(layout.files) == 1 else None
                 if outage is not None:
                     check(disk_usage(root).free >= 16384, "no storage credit")
-                    session.apply_settings(dict(close_redundant_connections=False))
-                    handle.set_flags(lt.torrent_flags.apply_ip_filter)
-                    session.set_ip_filter(lt.ip_filter())
+                    outage.arm(lt, session, handle, host)
                 peer = source.start(handle.status().total_wanted_done, wait_empty=wait_empty)
                 if wait_empty and peer is None:
                     # Do not let a previous selection's native peer list bypass the wait.
@@ -457,9 +478,7 @@ def serve(admitted):
                     # the next probe. The binding does not expose clear_peers.
                     if not peers and any(isinstance(a, (lt.peer_disconnected_alert, lt.peer_error_alert))
                                          for a in alerts):
-                        blocked = lt.ip_filter()
-                        blocked.add_rule(host, host, 1)
-                        session.set_ip_filter(blocked)
+                        outage.disconnected(lt, session, host)
                     if any(isinstance(a, lt.peer_connect_alert) for a in alerts):
                         outage.dispatched(now)
                     probe = not status.num_peers and stall != "waiting_peers" and outage.probe(now)
@@ -471,7 +490,7 @@ def serve(admitted):
                         # the resume boost can dispatch it immediately instead
                         # of waiting for the session's periodic peer scan.
                         pause()
-                        session.set_ip_filter(lt.ip_filter())
+                        outage.reset_candidates(lt, session, host)
                         connect(peer)
                         handle.resume()
                     else:
@@ -528,7 +547,7 @@ def serve(admitted):
     reply()
 
 
-if __name__ == "__main__":
+def main(outage_type=Outage):
     try:
         value = admit()
     except InterruptedError:
@@ -539,8 +558,12 @@ if __name__ == "__main__":
         reply(error="invalid")
     else:
         try:
-            serve(value)
+            serve(value, outage_type)
         except InterruptedError:
             reply(error="cancelled")
         except (RuntimeError, ValueError, OSError):
             reply(error="failed")
+
+
+if __name__ == "__main__":
+    main()
