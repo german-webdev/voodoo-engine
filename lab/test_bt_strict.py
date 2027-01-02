@@ -2,6 +2,8 @@
 from dataclasses import replace
 from hashlib import sha1, sha256
 from pathlib import Path
+import os
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -16,6 +18,74 @@ from bt_strict import LIMITS, Reader, inspect, match_info, topics
 from bt_resolve import collect
 from bt_verify import B, P, decode, reference
 from verify import bencode
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux descriptor aliases")
+class StoragePins(unittest.TestCase):
+    def setUp(self):
+        from bt_pins import PinnedFiles
+        from bt_strict import File
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()/"grant"
+        self.root.mkdir()
+        meta = self.root.stat()
+        self.lease = [meta.st_dev, meta.st_ino]
+        self.outside = self.root.parent/"sentinel"
+        self.outside.write_bytes(b"private")
+        self.file = self.root/"tree"/"a.bin"
+        self.layout = SimpleNamespace(files=[File(("tree", "a.bin"), 16)])
+        self.pin = PinnedFiles
+
+    def test_root_swap_before_prepare_and_budget(self):
+        from bt_pins import MAX_PINS
+        self.root.rename(self.root.with_name("old"))
+        self.root.mkdir()
+        with self.assertRaisesRegex(ValueError, "lease changed"):
+            self.pin(self.root, self.layout, self.lease)
+        self.layout.files *= MAX_PINS
+        with self.assertRaisesRegex(ValueError, "descriptor budget"):
+            self.pin(self.root, self.layout, self.lease)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_reject_existing_aliases_and_special_files(self):
+        self.file.parent.symlink_to(self.root.parent)
+        with self.assertRaises(OSError):
+            self.pin(self.root, self.layout, self.lease)
+        self.file.parent.unlink()
+        self.file.parent.mkdir()
+        for create in (self.file.symlink_to, self.file.hardlink_to, lambda _: os.mkfifo(self.file)):
+            create(self.outside)
+            with self.assertRaisesRegex(ValueError, "invalid staged file"):
+                self.pin(self.root, self.layout, self.lease)
+            self.file.unlink()
+        self.file.touch()
+        with self.assertRaisesRegex(ValueError, "fresh staging"):
+            self.pin(self.root, self.layout, self.lease, fresh=True)
+        self.assertEqual(self.outside.read_bytes(), b"private")
+
+    def test_alias_lifetime_and_recheck(self):
+        pins = self.pin(self.root, self.layout, self.lease)
+        self.addCleanup(pins.close)
+        path, = pins.paths
+        self.assertEqual(pins.configure(SimpleNamespace(), [2]), {2: str(path)})
+        extra = self.root.parent/"extra"
+        extra.hardlink_to(self.file)
+        with self.assertRaisesRegex(ValueError, "file changed"):
+            pins.verify()
+        extra.unlink()
+        old = self.file.with_name("old")
+        self.file.rename(old)
+        self.file.symlink_to(self.outside)
+        path.write_bytes(b"payload")
+        self.assertEqual(old.read_bytes(), b"payload")
+        self.assertEqual(self.outside.read_bytes(), b"private")
+        with self.assertRaisesRegex(ValueError, "name changed"):
+            pins.configure(SimpleNamespace(), [2])
+        with self.assertRaisesRegex(ValueError, "name changed"):
+            recheck(self.root, self.layout, lambda: False, pins)
+        pins.close()
+        self.assertFalse(path.exists())
 
 
 class Synchronization(unittest.TestCase):

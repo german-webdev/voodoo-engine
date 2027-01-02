@@ -22,6 +22,9 @@ mod handoff;
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
+#[cfg(target_os = "linux")]
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-8/proc-fd-1";
+#[cfg(not(target_os = "linux"))]
 const BUILD: &str = "rasterbar-2.1.3/lab-worker-8";
 type Result<T> = std::result::Result<T, Error>;
 
@@ -235,6 +238,8 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
             "files",
             "trackers",
             "reservable",
+            #[cfg(target_os = "linux")]
+            "storage",
         ],
         Some("prepare") => {
             if value["staging_id"]
@@ -727,6 +732,10 @@ impl Rasterbar {
             return Err(Error::Unconfirmed);
         }
         let reservable = report["reservable"].as_bool().ok_or(Error::Unconfirmed)?;
+        #[cfg(target_os = "linux")]
+        if report["storage"] != "proc-fd-1" {
+            return Err(Error::Unsupported);
+        }
         let manifest = manifest(report)?;
         self.pending.replace(Some(Pending {
             local: (reservable && cancel.is_none()).then(|| (raw.to_vec(), limits.clone())),
@@ -936,6 +945,14 @@ impl Rasterbar {
             "op":"prepare", "root":grant.staging_root, "route":discovery,
             "transport":transport, "rate":rate, "seed":seed, "carry":carry,
         });
+        #[cfg(target_os = "linux")]
+        let request = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = lock.metadata().map_err(|_| Error::Storage)?;
+            let mut request = request;
+            request["lease"] = json!([meta.dev(), meta.ino()]);
+            request
+        };
         let mut prepare = request.clone();
         let mut lock = HeldLease::reserve(lock)?;
         let restoring = restore.is_some();
@@ -1004,6 +1021,7 @@ impl Rasterbar {
 
 #[cfg(target_os = "linux")]
 fn lease(root: &Path) -> Result<fs::File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
     if !root.is_absolute()
         || root.to_str().is_none()
         || !root.is_dir()
@@ -1011,7 +1029,16 @@ fn lease(root: &Path) -> Result<fs::File> {
     {
         return Err(Error::Storage);
     }
-    let lock = fs::File::open(root).map_err(|_| Error::Storage)?;
+    let lock = fs::File::from(
+        openat2(
+            CWD,
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(|_| Error::Storage)?,
+    );
     lock.try_lock().map_err(|_| Error::Blocked)?;
     Ok(lock)
 }

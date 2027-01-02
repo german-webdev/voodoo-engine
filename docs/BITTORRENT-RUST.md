@@ -11,8 +11,45 @@ The [Rust owner](../lab/src/rasterbar.rs) starts one disposable [worker](../lab/
 - Only explicit `LabSeed` authorization permits the original synthetic endpoint. Other [lab policies](#discovery-and-transport) require their own grants. Silent discovery, unknown trackers and unapproved seeding fail closed. PEX and upload each require a separate explicit public profile. No tracker URL becomes authority. Magnet resolution checks caller limits during metadata and proof acquisition. The Rust host owns the selection, accepted epoch per task and command order. A later epoch cannot acquire the task until the previous session confirms shutdown, even with a different grant. No implicit selection change while running.
 - The process boundary contains the CPython to C++ binding. Rust never receives a handle from libtorrent. The Windows-only filesystem check uses one unsafe Win32 call with a live local file handle. A bounded request queue and a single pump handle the two blocking pipe directions. The owner polls deadlines and cancellation. Unexpected frames, lost replies and worker failures stop the transaction. Forced process termination is a failed session. Only an acknowledged shutdown followed by successful process exit and a joined pump releases the claim normally.
 - The [Windows trial](BITTORRENT-WINDOWS.md) uses a separate NTFS lease and independent ETW observation inside disconnected Hyper-V guests.
-- On Linux the owner locks the staging directory and checks existing entries against the admitted file tree. It rejects links, unexpected entries and oversized files. Trials require a fresh, exclusive supervisor-owned directory with no external writers. This does not prevent adversarial replacement after admission. The adapter reports confined storage as unavailable.
+- On Linux the owner locks the staging directory and checks existing entries against the admitted file tree. It rejects links, unexpected entries and oversized files. The [Linux worker](../lab/bt_pins.py) binds native I/O to open files. Confined storage remains unavailable as a general capability.
 - Checkpoints return no blob. Never restore peers, paths or permissions from resume state. Each restart uses the original source and a fresh grant containing only the logical tree. The first v1 restart exposed an extra libtorrent part file from overlapping pieces. The supervisor now keeps all auxiliary files in the retired grant and restores the payload alone. The Rust owner still rejects unexpected files. The staged result must pass an independent full disk recheck and a successful shutdown before the harness accepts it. The lab has no publication operation.
+
+## Linux staging
+
+The Linux owner requires the `proc-fd-1` admission field before sending
+a grant. Use a matching owner and worker. Retire older Linux lab checkpoints.
+The owner uses the already locked rustix version to open the root with
+`openat2` and `RESOLVE_NO_SYMLINKS`. The worker walks from the filesystem
+root with no-follow directory descriptors. The final device and inode must
+match the locked directory before it creates any entries. The 512-descriptor
+budget includes the ancestors, directories and logical files. Missing kernel
+support, inaccessible procfs or insufficient descriptors abort the trial.
+
+The worker creates files exclusively or inspects existing entries with
+`O_PATH`. Require regular single-link files on the staging volume within
+their declared lengths. For a multi-file grant, extend empty nonzero-length
+targets to one sparse byte. This keeps skipped v1 boundary bytes in private
+staging under the pinned library's existing-file rule. Only hash checks
+grant progress. Map every non-padding index to its own `/proc/self/fd`
+entry via `renamed_files`. Verify the mapping on every native add. Keep
+the procfs directory as the fallback so an auxiliary part file cannot
+be created under an unverified name. Recheck through the same pins.
+Name changes still present at a command boundary fail the session.
+Keep the descriptors through native retirement, including tracker
+switches and the final-piece upload cutoff.
+
+The [Linux witness](../lab/bt_pin_trial.py) holds the first resume and
+the next owner poll apart. Substitute a symlink at the root, parent or
+leaf, or a hard link at the leaf. Require the selected bytes at the
+original inode while the substitution exists, then restore the name.
+Check the full transfer and every outside sentinel in all three formats.
+Run only under the disconnected supervisor with independent observation.
+
+The grant covers file identities. Moving an already granted inode or
+adding another name to it cannot revoke ongoing writes to that inode.
+Keep exclusive control of the private profile, its mounts and publication.
+This lab does not isolate a malicious process with the same account or
+defend against changes to the mount namespace.
 
 ## Run
 

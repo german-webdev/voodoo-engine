@@ -778,7 +778,10 @@ class Corpus(unittest.TestCase):
 
         sample = dict(op="sample", files=[0])
         with tempfile.TemporaryDirectory() as work:
-            commands = [dict(op="prepare", root=work, route=0, transport="tcp", rate=block, carry=None),
+            root = Path(work).resolve()
+            meta = root.stat()
+            commands = [dict(op="prepare", root=root, route=0, transport="tcp", rate=block, carry=None,
+                             lease=[meta.st_dev, meta.st_ino]),
                         dict(op="run", files=[0], identity=[]), sample, sample,
                         dict(op="pause"), dict(op="shutdown")]
             with (patch("bt_worker.binding", return_value=lt),
