@@ -130,6 +130,9 @@ try {
             if (@($report -ceq "Tracker wait $kind passed").Count -ne 1) {
                 throw 'Incomplete tracker wait trial'
             }
+            if (@($report -ceq "Owner seed lab $kind restart passed").Count -ne 1) {
+                throw 'Incomplete seed owner restart'
+            }
             if (@($report -ceq "Policy lab $kind upload-pause passed").Count -ne 1) {
                 throw 'Incomplete upload pause trial'
             }
@@ -139,6 +142,11 @@ try {
         }
         if (@($report -match '^Read-only lab .* passed$').Count -ne 16) {
             throw 'Incomplete read-only trial'
+        }
+        if (@($report -cmatch '^Owner seed lab .* passed$').Count -ne 5 -or
+            @($report -ceq 'Owner seed lab hybrid resume-time passed').Count -ne 1 -or
+            @($report -ceq 'Owner seed lab hybrid pause-change passed').Count -ne 1) {
+            throw 'Incomplete seed owner trial'
         }
         if (@($report -match '^Policy lab .* passed$').Count -ne 15) {
             throw 'Incomplete policy trial'
@@ -162,6 +170,7 @@ try {
     if ($PerfBatch) { return }
     'Privacy lab passed 120 seconds of silence and 3 concurrent transfers'
     'Read-only lab passed 16 seed trials'
+    'Owner seed lab passed 5 restarts'
     'Tracker wait passed 3 empty-list trials'
     'Policy lab passed 15 upload, PEX and private tracker trials'
     'Discovery lab passed 28 tracker, DHT, privacy and transport trials'

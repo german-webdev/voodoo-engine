@@ -249,6 +249,9 @@ pub trait Session {
         progress: &mut dyn FnMut(u64),
     ) -> Result<(), Error>;
     fn seed_read_only(&mut self, published_root: &Path) -> Result<(), Error>;
+    /// Retire a paused seed into a fresh, trusted owner file. Success also
+    /// releases the staging lease. Does not grant permission to reconnect.
+    fn handoff_seed(&mut self, checkpoint: std::fs::File) -> Result<(), Error>;
     fn stop_seed(&mut self) -> Result<(), Error>;
     /// Retain the grant on failure. Only success permits owner teardown.
     fn shutdown(&mut self) -> Result<(), Error>;

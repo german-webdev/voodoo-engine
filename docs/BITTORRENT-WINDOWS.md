@@ -61,6 +61,12 @@ Run the [privacy trials](BITTORRENT-RUST.md#magnet-consent-and-parallel-transfer
 
 Require all twelve [restart trials](BITTORRENT-RUST.md#recovery-across-owner-exit), each with two separately traced owners. Finish with fifteen [outage trials](BITTORRENT-RUST.md#losing-a-live-peer), including [upload across grants](BITTORRENT-RUST.md#upload-across-grants), manual pause and [storage exhaustion](BITTORRENT-RUST.md#pausing-during-an-outage). Inside the disconnected guest the launcher creates a fixed 160 MiB VHD in the new temporary profile. Initialize only the blank disk returned by mounting that file. Format its single partition as NTFS and create an empty `ve-scratch` directory. Dismount the image in the cleanup path. Never use a host volume or an existing disk for pressure tests. Require separate ETW evidence for the original transfer, the queued task and the new epoch. Also require three [initial stall cases](BITTORRENT-RUST.md#initial-stalls) per format. The fifteen interruptions and nine idle cases add at least 34 minutes per desktop.
 
+In addition to the 16 read-only cases, require all five [owner restart
+trials](BITTORRENT-RUST.md#restarting-the-rust-owner). Each new Rust process
+gets a separate ETW trace. Require an empty owner destination set throughout,
+an empty worker set on replacement and replay, and the original approved
+tracker and peer for each active segment.
+
 ## Observations
 
 The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Windows 11 Enterprise Evaluation 26H2 build 26300.9457. Both used four virtual processors with 6 GiB and 8 GiB respectively and no network adapter. Retain the following failures when evaluating later attempts.
