@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from bt_adapter import select
-from bt_worker import finished, pause_and_flush
+from bt_worker import finished, pause_and_flush, remove_and_wait
 from bt_admission import check_subset
 from bt_generate import build
 from bt_recheck import recheck, scan
@@ -19,6 +19,21 @@ from verify import bencode
 
 
 class Synchronization(unittest.TestCase):
+    def test_removal_requires_a_fresh_alert(self):
+        class Removed:
+            pass
+
+        lt = SimpleNamespace(torrent_removed_alert=Removed)
+        session, handle = Mock(), Mock()
+        session.pop_alerts.side_effect = [[Removed()], [], [Removed()]]
+        remove_and_wait(lt, session, handle)
+        session.remove_torrent.assert_called_once_with(handle)
+        self.assertEqual(session.pop_alerts.call_count, 3)
+        session.pop_alerts.side_effect = [[Removed()], []]
+        with patch("bt_worker.time.monotonic", side_effect=[0, 20]):
+            with self.assertRaisesRegex(ValueError, "removal timeout"):
+                remove_and_wait(lt, session, handle)
+
     def test_checking_is_not_completion(self):
         layout = SimpleNamespace(files=[SimpleNamespace(size=17)])
         lt = SimpleNamespace(torrent_flags=SimpleNamespace(paused=4))

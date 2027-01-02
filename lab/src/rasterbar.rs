@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -877,6 +878,7 @@ impl Rasterbar {
             "transport":transport, "rate":rate, "seed":seed, "carry":carry,
         });
         let mut prepare = request.clone();
+        let mut lock = HeldLease::reserve(lock)?;
         let restoring = restore.is_some();
         if let Some((published, checkpoint)) = restore {
             let previous = grant.epoch.checked_sub(1).ok_or(Error::Blocked)?;
@@ -884,12 +886,23 @@ impl Rasterbar {
                 handoff::binding(grant.task, previous, admitted.digest, &request, published);
             prepare["history"] = handoff::consume(checkpoint, binding)?;
         }
+        // Once the worker sees the root, even a missing prepare reply may
+        // mean it opened files. Reserve both the task and the OS lease first.
         let mut pending = slot.take().ok_or(Error::Invalid)?;
+        let released = Rc::new(Cell::new(None));
+        let retain_upload = scope.is_some();
+        let mut epoch = self.epochs.entry(grant.task).insert_entry(Epoch {
+            number: grant.epoch,
+            released: released.clone(),
+            scope,
+            staging_id: String::new(),
+        });
+        lock.exposed = true;
         let ack = pending.worker.call(prepare, &[], None)?;
         if !carry.is_null() && carry[1] != ack["staging_id"] {
             return Err(Error::Unconfirmed);
         }
-        let staging_id = ack["staging_id"]
+        epoch.get_mut().staging_id = ack["staging_id"]
             .as_str()
             .ok_or(Error::Unconfirmed)?
             .to_owned();
@@ -908,18 +921,6 @@ impl Rasterbar {
                 task: grant.task,
                 staging: grant.staging_root.to_owned(),
             });
-        // Failed shutdown (including implicit drop) cannot release the task.
-        let released = Rc::new(Cell::new(None));
-        let retain_upload = scope.is_some();
-        self.epochs.insert(
-            grant.task,
-            Epoch {
-                number: grant.epoch,
-                released: released.clone(),
-                scope,
-                staging_id,
-            },
-        );
         Ok(Box::new(Active {
             worker: RefCell::new(pending.worker),
             lock: Some(lock),
@@ -1137,10 +1138,46 @@ impl Restart {
     }
 }
 
+// The process owns the handles. Dropping the session, even together with its
+// backend, cannot turn a missing acknowledgement into a successful drain.
+// Bound the cost of abandoned sessions and fail closed at capacity.
+static LEASES: Mutex<[Option<fs::File>; 64]> = Mutex::new([const { None }; 64]);
+
+struct HeldLease {
+    index: usize,
+    exposed: bool,
+}
+
+impl HeldLease {
+    fn reserve(file: fs::File) -> Result<Self> {
+        let mut leases = LEASES.lock().map_err(|_| Error::Blocked)?;
+        let index = leases
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Blocked)?;
+        leases[index] = Some(file);
+        Ok(Self {
+            index,
+            exposed: false,
+        })
+    }
+
+    fn release(mut self) {
+        self.exposed = false;
+    }
+}
+
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        if !self.exposed {
+            LEASES.lock().unwrap_or_else(|e| e.into_inner())[self.index] = None;
+        }
+    }
+}
+
 struct Active {
-    // Drop the worker before releasing the storage claim, even on early return.
     worker: RefCell<Worker>,
-    lock: Option<fs::File>,
+    lock: Option<HeldLease>,
     released: Rc<Cell<Option<u64>>>,
     retain_upload: bool,
     reported_upload: Cell<u64>,
@@ -1339,15 +1376,16 @@ impl Session for Active {
     }
 
     fn seed_read_only(&mut self, published_root: &Path) -> Result<()> {
-        if let Some(history) = &self.suspended {
+        if self.suspended.is_some() {
             if self.lock.is_none() || self.published.as_deref() != Some(published_root) {
                 return Err(Error::Blocked);
             }
             let restart = self.restart.as_mut().ok_or(Error::Blocked)?;
-            let worker = restart.reopen(&self.manifest, history)?;
+            // From here a failed reopen must not let shutdown rely on the
+            // previous worker's successful exit.
+            let history = self.suspended.take().ok_or(Error::Blocked)?;
+            let worker = restart.reopen(&self.manifest, &history)?;
             *self.worker.get_mut() = worker;
-            // Consume permission before the first command that can contact a peer.
-            self.suspended = None;
         } else {
             self.paused()?;
         }
@@ -1412,7 +1450,7 @@ impl Session for Active {
                 }
                 self.worker.get_mut().stop()?;
             }
-            self.lock.take();
+            self.lock.take().ok_or(Error::Unconfirmed)?.release();
             self.released.set(Some(uploaded));
         }
         Ok(())

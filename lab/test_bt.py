@@ -1,5 +1,6 @@
 """Cross-platform acceptance of the complete synthetic corpus."""
 from hashlib import sha256
+import os
 from pathlib import Path
 import tempfile
 import socket
@@ -18,6 +19,36 @@ from verify import bencode
 
 
 class Corpus(unittest.TestCase):
+    def test_lease_witness(self):
+        from bt_recovery import check_lease
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            check_lease(root, False)
+            with self.assertRaises(ValueError):
+                check_lease(root, True)
+            if os.name == "nt":
+                import _winapi as api
+                lock = root/".#ve31-lock"
+                lock.touch()
+                with self.assertRaises(ValueError):
+                    check_lease(root, True)
+                # Match the NTFS lease's exclusive access and delete-on-close.
+                handle = api.CreateFile(str(lock), api.GENERIC_WRITE, 0, 0,
+                                        api.OPEN_EXISTING, 0x04000000, 0)
+                close = api.CloseHandle
+            else:
+                import fcntl
+                handle = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                close = os.close
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                check_lease(root, True)
+                with self.assertRaises(ValueError):
+                    check_lease(root, False)
+            finally:
+                close(handle)
+            check_lease(root, False)
+
     def test_perf_worker_exit(self):
         from bt_perf_watch import exited
         with patch("bt_perf_watch.sys.platform", "linux"), patch("bt_perf_watch.sleep"), \
@@ -727,6 +758,10 @@ class Corpus(unittest.TestCase):
         source = Mock(private_pair=False, targets=[], uploaded=0, total=3*block)
         source.start.return_value = ("127.0.0.1", 19203)
         lt, session, handle = Mock(), Mock(), Mock()
+        # Explicit pause retires the uploading handle. Shutdown also
+        # retires the new paused handle that has no upload authority.
+        lt.torrent_removed_alert = SimpleNamespace
+        session.pop_alerts.side_effect = [[], [SimpleNamespace()], [], [SimpleNamespace()]]
         lt.torrent_flags.paused = 1
         status = handle.status.return_value
         status.errc.value.return_value = 0
@@ -744,7 +779,8 @@ class Corpus(unittest.TestCase):
         sample = dict(op="sample", files=[0])
         with tempfile.TemporaryDirectory() as work:
             commands = [dict(op="prepare", root=work, route=0, transport="tcp", rate=block, carry=None),
-                        dict(op="run", files=[0], identity=[]), sample, sample, dict(op="shutdown")]
+                        dict(op="run", files=[0], identity=[]), sample, sample,
+                        dict(op="pause"), dict(op="shutdown")]
             with (patch("bt_worker.binding", return_value=lt),
                   patch("bt_worker.Discovery", return_value=source),
                   patch("bt_worker.open_handle", return_value=(session, handle, [0], 1)),
@@ -755,6 +791,7 @@ class Corpus(unittest.TestCase):
                   patch("bt_worker.reply") as replies):
                 serve(admitted)
         pause.assert_called_once()
+        self.assertEqual(session.remove_torrent.call_count, 2)
         self.assertEqual(status.total_payload_upload, block)
         self.assertEqual([call.kwargs for call in replies.call_args_list if "stall" in call.kwargs],
                          [dict(verified=block, peers=0, uploaded=block, done=False, stall="local_limited")]*2)

@@ -150,8 +150,8 @@ fn trial() -> Result<(), Error> {
         .map_err(|_| Error::Storage)?;
     match mode.as_deref().and_then(|p| p.to_str()) {
         Some(
-            which @ ("--cut" | "--cut-collision" | "--restore-build" | "--restore-path"
-            | "--restore-missing"),
+            which @ ("--drain" | "--drain-invalid" | "--cut" | "--cut-collision"
+            | "--restore-build" | "--restore-path" | "--restore-missing"),
         ) => return recovery::trial(&mut backend, &limits, &raw, which),
         Some(which @ ("--perf" | "--perf-return" | "--perf-long")) => {
             let plan = match which {

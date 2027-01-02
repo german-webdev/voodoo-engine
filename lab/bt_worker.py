@@ -85,6 +85,21 @@ def wait_alert(session, kind, reason):
         time.sleep(.01)
 
 
+def peer_events(lt, session):
+    # Boost.Python wraps pointers into the current alert queue. Only the
+    # observations, never those wrappers, may survive the next pop.
+    alerts = session.pop_alerts()
+    disconnected = any(isinstance(a, (lt.peer_disconnected_alert, lt.peer_error_alert))
+                       for a in alerts)
+    return disconnected, any(isinstance(a, lt.peer_connect_alert) for a in alerts)
+
+
+def remove_and_wait(lt, session, handle):
+    session.pop_alerts()
+    session.remove_torrent(handle)
+    wait_alert(session, lt.torrent_removed_alert, "removal timeout")
+
+
 def pause_and_flush(lt, session, handle, uploading=False):
     # Old alerts cannot acknowledge a new pause or an explicit disk barrier.
     session.pop_alerts()
@@ -264,10 +279,11 @@ def serve(admitted, outage_type=Outage):
 
     def retire():
         nonlocal session, handle, uploading
-        session.remove_torrent(handle)
-        wait_alert(session, lt.torrent_removed_alert, "removal timeout")
-        # No resume data, remembered peer or queued upload crosses this barrier.
-        session = handle = None
+        remove_and_wait(lt, session, handle)
+        # Removal alone does not join the session thread. Drop the handle
+        # and the last session reference before replying or switching peers.
+        handle = None
+        session = None
         uploading = False
 
     def reopen(switch, downloaded):
@@ -344,6 +360,7 @@ def serve(admitted, outage_type=Outage):
             msg = receive()
             op = msg["op"]
             if op == "shutdown":
+                check(not running, "pause before shutdown")
                 break
             if scanning is not None:
                 check(op in ("check_next", "check_abort"), "scan in progress")
@@ -454,7 +471,7 @@ def serve(admitted, outage_type=Outage):
                         connect(peer)
                         retry = now+1
                         fallback = False
-                alerts = session.pop_alerts()
+                disconnected, dispatched = peer_events(lt, session)
                 stall = "none"
                 peers = status.num_peers
                 now = time.monotonic()
@@ -476,10 +493,9 @@ def serve(admitted, outage_type=Outage):
                     # connect_peer adds the endpoint to a native retry list. Evict
                     # the disconnected peer from this single-handle session until
                     # the next probe. The binding does not expose clear_peers.
-                    if not peers and any(isinstance(a, (lt.peer_disconnected_alert, lt.peer_error_alert))
-                                         for a in alerts):
+                    if not peers and disconnected:
                         outage.disconnected(lt, session, host)
-                    if any(isinstance(a, lt.peer_connect_alert) for a in alerts):
+                    if dispatched:
                         outage.dispatched(now)
                     probe = not status.num_peers and stall != "waiting_peers" and outage.probe(now)
                 if running and not done and waiting is None and not status.num_peers and probe:
@@ -537,13 +553,16 @@ def serve(admitted, outage_type=Outage):
                 raise ValueError("unknown request")
             reply()
     finally:
-        if scanning is not None:
-            scanning.close()
-        if seed is not None:
-            seed.close()
-        if handle is not None and handle.is_valid():
-            session.remove_torrent(handle)
-        source.stop()
+        try:
+            if scanning is not None:
+                scanning.close()
+            if seed is not None:
+                seed.close()
+                seed = None
+            if handle is not None:
+                retire()
+        finally:
+            source.stop()
     reply()
 
 
