@@ -21,7 +21,7 @@ def witness(listener, topic, data, wd, name, mode, received, command):
     upload(listener, topic, data, wd/"verified")
     if mode in ("satisfied", "off", "default"):
         return
-    segments = 2 if mode in ("restart", "resume-time") else 1
+    segments = 2 if mode in ("restart", "restart-stop", "resume-time") else 1
     for part in range(segments):
         start = monotonic()
         chunk = []
@@ -62,9 +62,10 @@ def segment(listener, topic, data, wd, name, mode, received, part, waiting, comm
                         message[9:] == data[part*P+start:part*P+start+B], "seed block")
                 received.append(monotonic()-began)
                 events.append("block")
-                if command and mode == "manual" and len(received) == 1:
+                stopping = mode == "manual" or (mode == "restart-stop" and part == 1)
+                if command and stopping and len(received) == 1:
                     (wd/"stop-seed").touch(exist_ok=False)
-                if command and mode == "restart" and part == 0 and len(received) == 3:
+                if command and mode in ("restart", "restart-stop") and part == 0 and len(received) == 3:
                     (wd/"pause-seed").touch(exist_ok=False)
                 if mode == "edit":
                     require(len(received) == 1, "upload after in-place change")
@@ -95,6 +96,7 @@ OPTIONS = {
     "default": "", "off": "--seed off", "manual": "--seed manual",
     "change": "--seed manual", "time": "--seed limited --seconds 2",
     "ratio": "--seed limited --ratio-milli 500", "restart": "--seed limited --ratio-milli 500",
+    "restart-stop": "--seed limited --ratio-milli 500",
     "first": "--seed limited --seconds 2 --ratio-milli 500",
     "last": "--seed limited --ratio-milli 500 --seconds 30",
     "satisfied": "--seed limited --seconds 30 --ratio-milli 250",
@@ -168,7 +170,7 @@ def trial(cmd, inputs, kind, mode, *, owner=False, command=False):
         seed_listener = listen(19203)
         peer = pool.submit(witness, seed_listener, topic, data, wd, name, mode, received, command)
         try:
-            restart = mode in ("restart", "resume-time", "pause-change")
+            restart = mode in ("restart", "restart-stop", "resume-time", "pause-change")
             if owner:
                 answer = owner_restart(cmd, wd, allowed, ports, mode, command)
             elif mode == "collision":
@@ -214,7 +216,7 @@ def trial(cmd, inputs, kind, mode, *, owner=False, command=False):
         reason = {"change": "changed", "edit": "changed", "manual": "manual", "ratio": "ratio",
                   "last": "ratio", "first": "time", "restart": "ratio", "resume-time": "time",
                   "satisfied": "ratio", "time": "time", "pause-change": "changed",
-                  "pause-stop": "manual", "collision": "manual",
+                  "pause-stop": "manual", "collision": "manual", "restart-stop": "manual",
                   "off": "disabled", "default": "disabled"}[mode]
         seconds = int(answer[-2])
         require(answer == ["admitted", sha256(raw).hexdigest(), "uploaded", str(P), "published",
@@ -226,6 +228,8 @@ def trial(cmd, inputs, kind, mode, *, owner=False, command=False):
         if mode in ("satisfied", "off", "default"):
             require(sent == P and seconds == 0 and (wd/"published"/name).read_bytes() == data,
                     "already satisfied")
+        elif mode == "restart-stop":
+            require(received[1] == 1 and sent < 3*P//2, "manual stop after owner restart")
         elif reason == "ratio":
             require(sent == 3*P//2, "ratio limit")
         elif reason == "time":
@@ -252,4 +256,4 @@ def suite(cmd, inputs):
     for mode in ("default", "off", "collision"):
         trial(cmd, inputs, "hybrid", mode)
     for mode in OPTIONS:
-        trial(cmd, inputs, "hybrid", mode, owner=mode == "restart", command=True)
+        trial(cmd, inputs, "hybrid", mode, owner=mode in ("restart", "restart-stop"), command=True)

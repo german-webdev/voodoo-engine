@@ -620,7 +620,8 @@ fn watch_seed(
             restarting = false;
         }
         if (which == "--seed-manual" && status.uploaded > (1 << 18))
-            || (which == "--publish" && std::path::Path::new("stop-seed").exists())
+            || (matches!(which, "--publish" | "--resume-seed")
+                && std::path::Path::new("stop-seed").exists())
         {
             session.stop_seed()?;
         }

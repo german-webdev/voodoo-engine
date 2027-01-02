@@ -185,7 +185,10 @@ Manual stop and pause requests come from the witness via fresh profile
 markers. Only a separate `--resume-seed` invocation with the same options
 may spend the checkpoint. Compare each mode, publication count, stop reason,
 peer payload, tracker counters and active time against the same expectations
-as the API trials. Require ten command trials and three additional API
+as the API trials. After restart also request a manual stop on the first new
+block. Require exactly one resumed block, a manual reason below the ratio
+threshold and the same cumulative peer and tracker counts across both owners.
+Require eleven command trials and three additional API
 controls for omission, explicit off and an occupied checkpoint. In the
 collision case the old bytes must survive, seeding must stay stopped, and a
 second task must fail to claim the staging directory until shutdown. After
