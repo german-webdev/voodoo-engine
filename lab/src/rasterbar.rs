@@ -804,16 +804,7 @@ impl Rasterbar {
             .discovery
             .authorize(privacy, u32::try_from(count).map_err(|_| Error::Invalid)?)?;
         let rate = policy.upload_bytes_per_second.map(|r| r.get());
-        let seed = match policy.seed {
-            Seed::Off => None,
-            Seed::UntilStopped => Some([0, 0]),
-            Seed::Timed(seconds) => Some([seconds.get(), 0]),
-            Seed::Ratio(milli) => Some([0, u64::from(milli.get())]),
-            Seed::FirstOf {
-                seconds,
-                ratio_milli,
-            } => Some([seconds.get(), u64::from(ratio_milli.get())]),
-        };
+        let seed = policy.seed.limits();
         if ((manifest.private || matches!(policy.discovery, Discovery::TrackerWithPex(_)))
             && policy.transport != Transport::Tcp)
             || (seed.is_some()
@@ -939,7 +930,7 @@ impl Rasterbar {
             manifest: pending.manifest,
             selection,
             can_upload: rate.is_some(),
-            can_seed: seed.is_some(),
+            seed: policy.seed,
             // A history prepare acknowledges only after a full offline recheck.
             checked: restoring,
             restart,
@@ -1158,7 +1149,7 @@ struct Active {
     selection: Selection,
     total: u64,
     can_upload: bool,
-    can_seed: bool,
+    seed: Seed,
     checked: bool,
     published: Option<PathBuf>,
     restart: Option<Restart>,
@@ -1343,6 +1334,10 @@ impl Session for Active {
         }
     }
 
+    fn seed_policy(&self) -> Seed {
+        self.seed
+    }
+
     fn seed_read_only(&mut self, published_root: &Path) -> Result<()> {
         if let Some(history) = &self.suspended {
             if self.lock.is_none() || self.published.as_deref() != Some(published_root) {
@@ -1356,7 +1351,7 @@ impl Session for Active {
         } else {
             self.paused()?;
         }
-        if !self.can_seed {
+        if self.seed == Seed::Off {
             return Err(Error::Unsupported);
         }
         if !self.checked || !published_root.is_absolute() || published_root.to_str().is_none() {

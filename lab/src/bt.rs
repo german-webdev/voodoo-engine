@@ -4,6 +4,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+pub mod seed_options;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     V1,
@@ -122,7 +124,7 @@ pub struct Selection {
     pub files: Vec<u32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Seed {
     #[default]
     Off,
@@ -133,6 +135,22 @@ pub enum Seed {
         seconds: NonZeroU64,
         ratio_milli: NonZeroU32,
     },
+}
+
+impl Seed {
+    /// Seconds and ratio thousandths. Zero leaves the corresponding bound open.
+    pub fn limits(self) -> Option<[u64; 2]> {
+        match self {
+            Self::Off => None,
+            Self::UntilStopped => Some([0, 0]),
+            Self::Timed(seconds) => Some([seconds.get(), 0]),
+            Self::Ratio(milli) => Some([0, u64::from(milli.get())]),
+            Self::FirstOf {
+                seconds,
+                ratio_milli,
+            } => Some([seconds.get(), u64::from(ratio_milli.get())]),
+        }
+    }
 }
 
 pub struct Policy {
@@ -248,7 +266,17 @@ pub trait Session {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
     ) -> Result<(), Error>;
+    fn seed_policy(&self) -> Seed;
     fn seed_read_only(&mut self, published_root: &Path) -> Result<(), Error>;
+    /// Called by the owner after publication. A disabled policy needs no
+    /// read grant and has a terminal reason without starting a sender.
+    fn start_published_seed(&mut self, published_root: &Path) -> Result<Option<Stop>, Error> {
+        if self.seed_policy() == Seed::Off {
+            return Ok(Some(Stop::Disabled));
+        }
+        self.seed_read_only(published_root)?;
+        Ok(None)
+    }
     /// Retire a paused seed into a fresh, trusted owner file. Success also
     /// releases the staging lease. Does not grant permission to reconnect.
     fn handoff_seed(&mut self, checkpoint: std::fs::File) -> Result<(), Error>;

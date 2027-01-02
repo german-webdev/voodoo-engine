@@ -148,6 +148,19 @@ try {
             @($report -ceq 'Owner seed lab hybrid pause-change passed').Count -ne 1) {
             throw 'Incomplete seed owner trial'
         }
+        if (@($report -cmatch '^Seed policy lab .* passed$').Count -ne 13) {
+            throw 'Incomplete seed policy trial'
+        }
+        foreach ($mode in 'default', 'off', 'collision') {
+            if (@($report -ceq "Seed policy lab api hybrid $mode passed").Count -ne 1) {
+                throw 'Missing seed API control'
+            }
+        }
+        foreach ($mode in 'default', 'off', 'manual', 'change', 'time', 'ratio', 'restart', 'first', 'last', 'satisfied') {
+            if (@($report -ceq "Seed policy lab cli hybrid $mode passed").Count -ne 1) {
+                throw 'Missing seed command trial'
+            }
+        }
         if (@($report -match '^Policy lab .* passed$').Count -ne 15) {
             throw 'Incomplete policy trial'
         }
@@ -171,6 +184,7 @@ try {
     'Privacy lab passed 120 seconds of silence and 3 concurrent transfers'
     'Read-only lab passed 16 seed trials'
     'Owner seed lab passed 5 restarts'
+    'Seed policy lab passed 3 API controls and 10 command trials'
     'Tracker wait passed 3 empty-list trials'
     'Policy lab passed 15 upload, PEX and private tracker trials'
     'Discovery lab passed 28 tracker, DHT, privacy and transport trials'

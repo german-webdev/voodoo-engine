@@ -39,9 +39,31 @@ fn trial() -> Result<(), Error> {
     let mut seeding = Seed::Off;
     let pause_wait = mode.as_deref().and_then(|p| p.to_str()) == Some("--wait-pause");
     let mut pause_upload = mode.as_deref().and_then(|p| p.to_str()) == Some("--upload-pause");
+    let which = seed_mode
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .unwrap_or_default();
+    let command = matches!(which, "--publish" | "--resume-seed");
     let discovery = match mode.as_deref().and_then(|p| p.to_str()) {
+        Some("--publish" | "--resume-seed") => {
+            let args = args
+                .by_ref()
+                .map(|arg| {
+                    arg.into_os_string()
+                        .into_string()
+                        .map_err(|_| Error::Invalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let options = seed_options::Options::parse(&args)?;
+            rate = Some(options.rate);
+            seeding = options.seed;
+            Discovery::Tracker(0)
+        }
         Some(
             which @ ("--seed-ratio"
+            | "--seed-default"
+            | "--seed-off"
+            | "--seed-collision"
             | "--seed-time"
             | "--seed-first"
             | "--seed-last"
@@ -62,6 +84,8 @@ fn trial() -> Result<(), Error> {
             use std::num::{NonZeroU32, NonZeroU64};
             rate = NonZeroU64::new(65536);
             seeding = match which {
+                "--seed-default" => Seed::default(),
+                "--seed-off" => Seed::Off,
                 "--seed-time"
                 | "--seed-resume-time"
                 | "--seed-owner-time"
@@ -224,22 +248,19 @@ fn trial() -> Result<(), Error> {
         resume: None,
     };
     let seeded = !matches!(seeding, Seed::Off);
+    let publish = seeded || command || matches!(which, "--seed-default" | "--seed-off");
     let policy = Policy {
         discovery,
         transport,
         seed: seeding,
         upload_bytes_per_second: rate,
     };
-    let which = seed_mode
-        .as_deref()
-        .and_then(|p| p.to_str())
-        .unwrap_or_default();
     let published = std::env::current_dir()
         .map_err(|_| Error::Storage)?
         .join("published");
     if matches!(
         which,
-        "--seed-restore-ratio" | "--seed-restore-time" | "--seed-spent"
+        "--seed-restore-ratio" | "--seed-restore-time" | "--seed-spent" | "--resume-seed"
     ) {
         let open = || {
             File::options()
@@ -254,16 +275,18 @@ fn trial() -> Result<(), Error> {
             staging_root: &root,
             resume: None,
         };
-        let changed = Policy {
-            discovery,
-            transport,
-            seed: Seed::UntilStopped,
-            upload_bytes_per_second: rate,
-        };
-        assert!(matches!(
-            backend.resume_seed(&manifest, next(2), changed, &published, open()?),
-            Err(Error::Blocked)
-        ));
+        if !command {
+            let changed = Policy {
+                discovery,
+                transport,
+                seed: Seed::UntilStopped,
+                upload_bytes_per_second: rate,
+            };
+            assert!(matches!(
+                backend.resume_seed(&manifest, next(2), changed, &published, open()?),
+                Err(Error::Blocked)
+            ));
+        }
         let result = backend.resume_seed(&manifest, next(2), policy, &published, open()?);
         if which == "--seed-spent" {
             assert!(matches!(result, Err(Error::Blocked)));
@@ -271,6 +294,7 @@ fn trial() -> Result<(), Error> {
             return Ok(());
         }
         let mut session = result?;
+        report_seed(session.seed_policy());
         assert!(matches!(session.run(2), Err(Error::Blocked)));
         watch_seed(&mut *session, &root, &published, which)?;
         session.shutdown()?;
@@ -423,7 +447,8 @@ fn trial() -> Result<(), Error> {
         ));
     }
     session.recheck(&cancel)?;
-    if seeded {
+    if publish {
+        report_seed(session.seed_policy());
         let name = &manifest.files[0].components[0];
         std::fs::create_dir(&published).map_err(|_| Error::Storage)?;
         let mut input = File::open(root.join(name)).map_err(|_| Error::Storage)?;
@@ -439,13 +464,55 @@ fn trial() -> Result<(), Error> {
         output.sync_all().map_err(|_| Error::Storage)?;
         drop(output);
         println!("published");
-        session.seed_read_only(&published)?;
-        assert!(matches!(session.run(1), Err(Error::Blocked)));
-        assert!(matches!(
-            session.seed_read_only(&published),
-            Err(Error::Blocked)
-        ));
-        watch_seed(&mut *session, &root, &published, which)?;
+        match session.start_published_seed(&published)? {
+            Some(Stop::Disabled) if !seeded => {
+                assert!(matches!(
+                    session.seed_read_only(&published),
+                    Err(Error::Unsupported)
+                ));
+                let sample = session.sample()?;
+                assert!(matches!(sample.state, State::Paused));
+                assert_eq!(sample.peers, 0);
+                println!(
+                    "stopped disabled {} {}",
+                    sample.uploaded, sample.seed_seconds
+                );
+            }
+            None if seeded => {
+                assert!(matches!(session.run(1), Err(Error::Blocked)));
+                assert!(matches!(
+                    session.seed_read_only(&published),
+                    Err(Error::Blocked)
+                ));
+                watch_seed(&mut *session, &root, &published, which)?;
+            }
+            _ => return Err(Error::Unconfirmed),
+        }
+        if which == "--seed-collision" {
+            let next = backend.inspect(&raw, &limits)?;
+            let mut probe = || {
+                backend.prepare(
+                    &next,
+                    choose(vec![0]),
+                    Grant {
+                        task: 2,
+                        epoch: 1,
+                        staging_root: &root,
+                        resume: None,
+                    },
+                    Policy {
+                        discovery,
+                        transport,
+                        seed: Seed::Off,
+                        upload_bytes_per_second: None,
+                    },
+                )
+            };
+            assert!(matches!(probe(), Err(Error::Blocked)));
+            session.shutdown()?;
+            let mut successor = probe()?;
+            successor.shutdown()?;
+        }
     } else {
         assert!(matches!(
             session.seed_read_only(&published),
@@ -459,6 +526,14 @@ fn trial() -> Result<(), Error> {
     Ok(())
 }
 
+fn report_seed(seed: Seed) {
+    match seed.limits() {
+        None => println!("policy off"),
+        Some([0, 0]) => println!("policy manual"),
+        Some([seconds, ratio]) => println!("policy limited {seconds} {ratio}"),
+    }
+}
+
 fn watch_seed(
     session: &mut dyn Session,
     root: &std::path::Path,
@@ -466,6 +541,7 @@ fn watch_seed(
     which: &str,
 ) -> Result<(), Error> {
     let handoff = matches!(which, "--seed-owner-ratio" | "--seed-owner-time");
+    let collision = which == "--seed-collision";
     let mut restarting = handoff
         || matches!(
             which,
@@ -491,7 +567,8 @@ fn watch_seed(
         if !matches!(status.state, State::Seeding) || Instant::now() >= deadline {
             return Err(Error::Unconfirmed);
         }
-        if restarting && status.uploaded >= (1 << 18) + 3 * 16384 {
+        let requested = which == "--publish" && std::path::Path::new("pause-seed").exists();
+        if requested || ((restarting || collision) && status.uploaded >= (1 << 18) + 3 * 16384) {
             session.pause()?;
             session.pause()?;
             let before = session.sample()?;
@@ -500,7 +577,24 @@ fn watch_seed(
             assert!(matches!(session.run(1), Err(Error::Blocked)));
             assert!(matches!(session.seed_read_only(root), Err(Error::Blocked)));
             println!("paused {}", before.uploaded);
-            if handoff {
+            if collision {
+                let older = File::options()
+                    .read(true)
+                    .write(true)
+                    .open("seed-state")
+                    .map_err(|_| Error::Storage)?;
+                assert!(matches!(session.handoff_seed(older), Err(Error::Storage)));
+                assert!(matches!(
+                    session.seed_read_only(published),
+                    Err(Error::Blocked)
+                ));
+                assert!(matches!(
+                    session.sample()?.state,
+                    State::SeedStopped(Stop::Manual)
+                ));
+                continue;
+            }
+            if handoff || requested {
                 let state = File::create_new("seed-state").map_err(|_| Error::Storage)?;
                 session.handoff_seed(state)?;
                 assert!(matches!(
@@ -525,7 +619,9 @@ fn watch_seed(
             ));
             restarting = false;
         }
-        if which == "--seed-manual" && status.uploaded > (1 << 18) {
+        if (which == "--seed-manual" && status.uploaded > (1 << 18))
+            || (which == "--publish" && std::path::Path::new("stop-seed").exists())
+        {
             session.stop_seed()?;
         }
         std::thread::sleep(Duration::from_millis(20));

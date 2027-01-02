@@ -76,6 +76,13 @@ test "$(grep -c '^verified discovery ' "$work/results")" = 28
 test "$(grep -c '^Policy lab .* passed$' "$work/results")" = 15
 test "$(grep -c '^Read-only lab .* passed$' "$work/results")" = 16
 test "$(grep -c '^Owner seed lab .* passed$' "$work/results")" = 5
+test "$(grep -c '^Seed policy lab .* passed$' "$work/results")" = 13
+for mode in default off collision; do
+    test "$(grep -Fxc "Seed policy lab api hybrid $mode passed" "$work/results")" = 1
+done
+for mode in default off manual change time ratio restart first last satisfied; do
+    test "$(grep -Fxc "Seed policy lab cli hybrid $mode passed" "$work/results")" = 1
+done
 for mode in resume-time pause-change; do
     test "$(grep -Fxc "Owner seed lab hybrid $mode passed" "$work/results")" = 1
 done
@@ -108,6 +115,7 @@ done
 echo "Privacy lab passed 120 seconds of silence and 3 concurrent transfers"
 echo "Read-only lab passed 16 seed trials"
 echo "Owner seed lab passed 5 restarts"
+echo "Seed policy lab passed 3 API controls and 10 command trials"
 echo "Tracker wait passed 3 empty-list trials"
 echo "Policy lab passed 15 upload, PEX and private tracker trials"
 echo "Discovery lab passed 28 tracker, DHT, privacy and transport trials"
