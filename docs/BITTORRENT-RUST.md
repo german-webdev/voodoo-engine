@@ -163,6 +163,43 @@ Require another explicit grant of the same published root. Inspect the retained 
 
 The witness requires two child lifetimes in each restart trial. It queues requests on a different piece after the pause. Compare both tracker cycles and both peer counts with the owner. Each format must still stop at eight cumulative blocks after publication. Hybrid also requires two active seconds across a 2.2 second pause. Measure the sum of connected intervals from handshake to EOF within one 250 ms block of the requested duration, excluding the gap. A replacement during pause must stop the task without another seed connection. In a separate case explicitly stop while suspended. Require refusal of the original root, no new worker, no second seed announce and no peer reconnect. Finally set 64 KiB/s, 30 seconds and 250 thousandths. The download has already satisfied this ratio, so no additional announce or connection is allowed.
 
+### Restarting the Rust owner
+
+For a local single-file seed, pause through the worker exit barrier first. The
+owner creates a fresh checkpoint file in its trusted profile, separate from
+staging and publication. `Session::handoff_seed` retires the old permission
+before writing. It records the exact uploaded bytes, active nanoseconds and
+the two file identity stamps. The [checkpoint](../lab/src/rasterbar/handoff.rs)
+binds these fields to the schema, adapter build, task, epoch, original metainfo
+digest, both roots, tracker, rate and limits. It contains no paths, source
+bytes, addresses or authority to resume. A successful sync releases the
+lease. On failure keep the old permission retired and call shutdown. Never
+overwrite an earlier record.
+
+The next owner inspects the same metainfo and supplies a fresh grant for the
+immediate successor epoch. Only an explicit `Rasterbar::resume_seed` call with
+matching policy and the published root can use the owner's read/write handle.
+Lock the file, bound the record to 1 KiB and check the complete report. A
+mismatched grant leaves it available. Append and sync a consumption marker
+before native prepare so a later failure cannot authorize a replay. Recheck
+staging offline, then check the published identity and bytes before discovery.
+The ordinary download and resume-blob paths never read this file.
+
+Run the five owner trials in the standard suite. Observe each process lifetime
+and its worker separately. Across a pause of at least 2.2 seconds require the
+same eight-block ratio result for all three formats and the same two active
+seconds for hybrid. Challenge a changed policy before the correct grant. A
+replacement with identical bytes during the pause must stop hybrid without
+any resumed contact. Start a third owner after each ratio grant and require
+silence and rejection. Check one publication across the first two processes
+and compare the cumulative counters with peer bytes and tracker requests.
+
+These are orderly restarts. A lost or spent record leaves no restart permission.
+The owner must keep one authoritative file, with no copies, links, rollback
+or competing writers. The checksum detects corruption in that trusted profile.
+It provides no authentication against another writer. No power-loss durability,
+automatic recovery of an active sender or production profile migration is claimed.
+
 ## Magnet consent and parallel transfers
 
 Staging a magnet revokes the previous pending source and drains its worker. An approval must refer to the current allocation, even if an earlier URI had identical bytes. Reject stale tracker and DHT approvals without consuming the new request. Cancellation revokes the pending generation. Synchronous resolution stages and approves a single request. Keep staging separate from an already running session and its storage lease.

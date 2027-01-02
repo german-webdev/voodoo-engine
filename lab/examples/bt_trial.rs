@@ -49,6 +49,11 @@ fn trial() -> Result<(), Error> {
             | "--seed-change"
             | "--seed-edit"
             | "--seed-restart"
+            | "--seed-owner-ratio"
+            | "--seed-owner-time"
+            | "--seed-restore-ratio"
+            | "--seed-restore-time"
+            | "--seed-spent"
             | "--seed-pause-stop"
             | "--seed-pause-change"
             | "--seed-resume-time"
@@ -57,8 +62,15 @@ fn trial() -> Result<(), Error> {
             use std::num::{NonZeroU32, NonZeroU64};
             rate = NonZeroU64::new(65536);
             seeding = match which {
-                "--seed-time" | "--seed-resume-time" => Seed::Timed(NonZeroU64::new(2).unwrap()),
-                "--seed-ratio" | "--seed-restart" => Seed::Ratio(NonZeroU32::new(500).unwrap()),
+                "--seed-time"
+                | "--seed-resume-time"
+                | "--seed-owner-time"
+                | "--seed-restore-time" => Seed::Timed(NonZeroU64::new(2).unwrap()),
+                "--seed-ratio"
+                | "--seed-restart"
+                | "--seed-owner-ratio"
+                | "--seed-restore-ratio"
+                | "--seed-spent" => Seed::Ratio(NonZeroU32::new(500).unwrap()),
                 "--seed-first" | "--seed-last" | "--seed-satisfied" => Seed::FirstOf {
                     seconds: NonZeroU64::new(if which == "--seed-first" { 2 } else { 30 }).unwrap(),
                     ratio_milli: NonZeroU32::new(if which == "--seed-satisfied" {
@@ -218,6 +230,53 @@ fn trial() -> Result<(), Error> {
         seed: seeding,
         upload_bytes_per_second: rate,
     };
+    let which = seed_mode
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .unwrap_or_default();
+    let published = std::env::current_dir()
+        .map_err(|_| Error::Storage)?
+        .join("published");
+    if matches!(
+        which,
+        "--seed-restore-ratio" | "--seed-restore-time" | "--seed-spent"
+    ) {
+        let open = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .open("seed-state")
+                .map_err(|_| Error::Storage)
+        };
+        let next = |epoch| Grant {
+            task: 1,
+            epoch,
+            staging_root: &root,
+            resume: None,
+        };
+        let changed = Policy {
+            discovery,
+            transport,
+            seed: Seed::UntilStopped,
+            upload_bytes_per_second: rate,
+        };
+        assert!(matches!(
+            backend.resume_seed(&manifest, next(2), changed, &published, open()?),
+            Err(Error::Blocked)
+        ));
+        let result = backend.resume_seed(&manifest, next(2), policy, &published, open()?);
+        if which == "--seed-spent" {
+            assert!(matches!(result, Err(Error::Blocked)));
+            println!("blocked");
+            return Ok(());
+        }
+        let mut session = result?;
+        assert!(matches!(session.run(2), Err(Error::Blocked)));
+        watch_seed(&mut *session, &root, &published, which)?;
+        session.shutdown()?;
+        println!("staged");
+        return Ok(());
+    }
     let mut session = backend.prepare(
         &manifest,
         choose(if subset { vec![1] } else { all.clone() }),
@@ -357,9 +416,6 @@ fn trial() -> Result<(), Error> {
         session.recheck(&AtomicBool::new(true)),
         Err(Error::Cancelled)
     ));
-    let published = std::env::current_dir()
-        .map_err(|_| Error::Storage)?
-        .join("published");
     if seeded {
         assert!(matches!(
             session.seed_read_only(&published),
@@ -368,7 +424,6 @@ fn trial() -> Result<(), Error> {
     }
     session.recheck(&cancel)?;
     if seeded {
-        let which = seed_mode.as_deref().and_then(|p| p.to_str()).unwrap();
         let name = &manifest.files[0].components[0];
         std::fs::create_dir(&published).map_err(|_| Error::Storage)?;
         let mut input = File::open(root.join(name)).map_err(|_| Error::Storage)?;
@@ -390,59 +445,7 @@ fn trial() -> Result<(), Error> {
             session.seed_read_only(&published),
             Err(Error::Blocked)
         ));
-        let mut restarting = matches!(
-            which,
-            "--seed-restart" | "--seed-pause-stop" | "--seed-pause-change" | "--seed-resume-time"
-        );
-        let deadline = Instant::now() + Duration::from_secs(24);
-        loop {
-            let status = session.sample()?;
-            if let State::SeedStopped(reason) = status.state {
-                let reason = match reason {
-                    Stop::Manual => "manual",
-                    Stop::Time => "time",
-                    Stop::Ratio => "ratio",
-                    Stop::Changed => "changed",
-                    Stop::Disabled => return Err(Error::Unconfirmed),
-                };
-                println!(
-                    "stopped {reason} {} {}",
-                    status.uploaded, status.seed_seconds
-                );
-                break;
-            }
-            if !matches!(status.state, State::Seeding) || Instant::now() >= deadline {
-                return Err(Error::Unconfirmed);
-            }
-            if restarting && status.uploaded >= (1 << 18) + 3 * 16384 {
-                session.pause()?;
-                session.pause()?;
-                let before = session.sample()?;
-                assert!(matches!(before.state, State::Paused));
-                assert_eq!(before.peers, 0);
-                assert!(matches!(session.run(1), Err(Error::Blocked)));
-                assert!(matches!(session.seed_read_only(&root), Err(Error::Blocked)));
-                println!("paused {}", before.uploaded);
-                std::thread::sleep(Duration::from_millis(2200));
-                let after = session.sample()?;
-                assert_eq!(before.uploaded, after.uploaded);
-                assert_eq!(before.seed_seconds, after.seed_seconds);
-                if which == "--seed-pause-stop" {
-                    session.stop_seed()?;
-                } else {
-                    session.seed_read_only(&published)?;
-                }
-                assert!(matches!(
-                    session.seed_read_only(&published),
-                    Err(Error::Blocked)
-                ));
-                restarting = false;
-            }
-            if which == "--seed-manual" && status.uploaded > (1 << 18) {
-                session.stop_seed()?;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        watch_seed(&mut *session, &root, &published, which)?;
     } else {
         assert!(matches!(
             session.seed_read_only(&published),
@@ -453,6 +456,80 @@ fn trial() -> Result<(), Error> {
     session.shutdown()?;
     assert!(matches!(session.run(1), Err(Error::Blocked)));
     println!("staged");
+    Ok(())
+}
+
+fn watch_seed(
+    session: &mut dyn Session,
+    root: &std::path::Path,
+    published: &std::path::Path,
+    which: &str,
+) -> Result<(), Error> {
+    let handoff = matches!(which, "--seed-owner-ratio" | "--seed-owner-time");
+    let mut restarting = handoff
+        || matches!(
+            which,
+            "--seed-restart" | "--seed-pause-stop" | "--seed-pause-change" | "--seed-resume-time"
+        );
+    let deadline = Instant::now() + Duration::from_secs(24);
+    loop {
+        let status = session.sample()?;
+        if let State::SeedStopped(reason) = status.state {
+            let reason = match reason {
+                Stop::Manual => "manual",
+                Stop::Time => "time",
+                Stop::Ratio => "ratio",
+                Stop::Changed => "changed",
+                Stop::Disabled => return Err(Error::Unconfirmed),
+            };
+            println!(
+                "stopped {reason} {} {}",
+                status.uploaded, status.seed_seconds
+            );
+            break;
+        }
+        if !matches!(status.state, State::Seeding) || Instant::now() >= deadline {
+            return Err(Error::Unconfirmed);
+        }
+        if restarting && status.uploaded >= (1 << 18) + 3 * 16384 {
+            session.pause()?;
+            session.pause()?;
+            let before = session.sample()?;
+            assert!(matches!(before.state, State::Paused));
+            assert_eq!(before.peers, 0);
+            assert!(matches!(session.run(1), Err(Error::Blocked)));
+            assert!(matches!(session.seed_read_only(root), Err(Error::Blocked)));
+            println!("paused {}", before.uploaded);
+            if handoff {
+                let state = File::create_new("seed-state").map_err(|_| Error::Storage)?;
+                session.handoff_seed(state)?;
+                assert!(matches!(
+                    session.seed_read_only(published),
+                    Err(Error::Blocked)
+                ));
+                assert!(matches!(session.sample(), Err(Error::Blocked)));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(2200));
+            let after = session.sample()?;
+            assert_eq!(before.uploaded, after.uploaded);
+            assert_eq!(before.seed_seconds, after.seed_seconds);
+            if which == "--seed-pause-stop" {
+                session.stop_seed()?;
+            } else {
+                session.seed_read_only(published)?;
+            }
+            assert!(matches!(
+                session.seed_read_only(published),
+                Err(Error::Blocked)
+            ));
+            restarting = false;
+        }
+        if which == "--seed-manual" && status.uploaded > (1 << 18) {
+            session.stop_seed()?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 

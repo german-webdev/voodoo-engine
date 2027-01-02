@@ -16,6 +16,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod handoff;
+
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
@@ -750,6 +752,47 @@ impl BtBackend for Rasterbar {
         grant: Grant<'_>,
         policy: Policy,
     ) -> Result<Box<dyn Session>> {
+        self.prepare_inner(manifest, selection, grant, policy, None)
+    }
+}
+
+impl Rasterbar {
+    /// Explicit new permission for a single-file local seed. All paths and
+    /// the writable checkpoint handle come from the trusted owner.
+    pub fn resume_seed(
+        &mut self,
+        manifest: &Manifest,
+        grant: Grant<'_>,
+        policy: Policy,
+        published: &Path,
+        checkpoint: fs::File,
+    ) -> Result<Box<dyn Session>> {
+        if !published.is_absolute() || published.to_str().is_none() {
+            return Err(Error::Storage);
+        }
+        let selection = Selection {
+            manifest: manifest.id,
+            files: vec![0],
+        };
+        let mut session = self.prepare_inner(
+            manifest,
+            selection,
+            grant,
+            policy,
+            Some((published, checkpoint)),
+        )?;
+        session.seed_read_only(published)?;
+        Ok(session)
+    }
+
+    fn prepare_inner(
+        &mut self,
+        manifest: &Manifest,
+        selection: Selection,
+        grant: Grant<'_>,
+        policy: Policy,
+        restore: Option<(&Path, fs::File)>,
+    ) -> Result<Box<dyn Session>> {
         let discovery = route(policy.discovery)?;
         let privacy = if manifest.private {
             Privacy::Private
@@ -826,20 +869,32 @@ impl BtBackend for Rasterbar {
             rate,
         });
         let mut carry = Value::Null;
-        if rate.is_some() {
+        if restore.is_some() {
+            if seed.is_none() || admitted.local.is_none() || self.epochs.contains_key(&grant.task) {
+                return Err(Error::Blocked);
+            }
+        } else if rate.is_some() {
             let path = manifest.files[0]
                 .components
                 .iter()
                 .fold(grant.staging_root.to_owned(), |path, part| path.join(part));
             carry = upload_carry(&self.epochs, grant.task, scope.as_ref(), &path)?;
         }
-        let mut pending = slot.take().ok_or(Error::Invalid)?;
         // Never import a resume blob. The candidate must check existing files from disk.
         let request = json!({
             "op":"prepare", "root":grant.staging_root, "route":discovery,
             "transport":transport, "rate":rate, "seed":seed, "carry":carry,
         });
-        let ack = pending.worker.call(request.clone(), &[], None)?;
+        let mut prepare = request.clone();
+        let restoring = restore.is_some();
+        if let Some((published, checkpoint)) = restore {
+            let previous = grant.epoch.checked_sub(1).ok_or(Error::Blocked)?;
+            let binding =
+                handoff::binding(grant.task, previous, admitted.digest, &request, published);
+            prepare["history"] = handoff::consume(checkpoint, binding)?;
+        }
+        let mut pending = slot.take().ok_or(Error::Invalid)?;
+        let ack = pending.worker.call(prepare, &[], None)?;
         if !carry.is_null() && carry[1] != ack["staging_id"] {
             return Err(Error::Unconfirmed);
         }
@@ -859,6 +914,7 @@ impl BtBackend for Rasterbar {
                 raw,
                 limits,
                 request,
+                task: grant.task,
                 staging: grant.staging_root.to_owned(),
             });
         // Failed shutdown (including implicit drop) cannot release the task.
@@ -884,7 +940,8 @@ impl BtBackend for Rasterbar {
             selection,
             can_upload: rate.is_some(),
             can_seed: seed.is_some(),
-            checked: false,
+            // A history prepare acknowledges only after a full offline recheck.
+            checked: restoring,
             restart,
             published: None,
             suspended: None,
@@ -1060,6 +1117,7 @@ struct Restart {
     raw: Vec<u8>,
     limits: Limits,
     request: Value,
+    task: u64,
     staging: PathBuf,
 }
 
@@ -1082,12 +1140,7 @@ impl Restart {
         }
         check_tree(&self.staging, manifest)?;
         let mut request = self.request.clone();
-        request["history"] = json!([
-            history["uploaded"],
-            history["elapsed"],
-            history["file_id"],
-            history["staging_id"]
-        ]);
+        request["history"] = handoff::history(history);
         pending.worker.call(request, &[], None)?;
         Ok(pending.worker)
     }
@@ -1314,6 +1367,26 @@ impl Session for Active {
             .call(json!({"op":"seed","published":published_root}), &[], None)?;
         self.published = Some(published_root.to_owned());
         Ok(())
+    }
+
+    fn handoff_seed(&mut self, checkpoint: fs::File) -> Result<()> {
+        if self.lock.is_none() {
+            return Err(Error::Blocked);
+        }
+        let report = self.suspended.as_ref().ok_or(Error::Blocked)?;
+        let published = self.published.as_deref().ok_or(Error::Blocked)?;
+        // Even a failed sync can leave a readable record. Never let this
+        // owner advance the counters again once it has attempted a handoff.
+        let restart = self.restart.take().ok_or(Error::Blocked)?;
+        let binding = handoff::binding(
+            restart.task,
+            self.epoch,
+            Sha256::digest(&restart.raw).into(),
+            &restart.request,
+            published,
+        );
+        handoff::write(checkpoint, binding, report)?;
+        self.shutdown()
     }
 
     fn stop_seed(&mut self) -> Result<()> {

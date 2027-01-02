@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from struct import pack, unpack
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 
 from bt_admission import frames
 from bt_isolated import guard
@@ -87,7 +87,29 @@ def segment(listener, topic, data, wd, name, mode, received, part, waiting):
     return elapsed
 
 
-def trial(cmd, inputs, kind, mode):
+def owner_restart(cmd, wd, allowed, ports, mode):
+    limit = "time" if mode == "resume-time" else "ratio"
+    first = observe([*cmd, "--seed-owner-"+limit], wd, allowed, ports,
+                    by_worker=[(allowed, ports)])
+    require(len(first) == 8 and first[-3] == "paused" and first[-1] == "staged",
+            "owner handoff")
+    state = wd/"seed-state"
+    saved = state.read_bytes()
+    require(32 < len(saved) <= 1024, "checkpoint size")
+    sleep(2.2)
+    ports.clear()
+    targets = set() if mode == "pause-change" else allowed
+    second = observe([*cmd, "--seed-restore-"+limit], wd, targets, ports,
+                     by_worker=[(targets, ports)])
+    require(second[:2] == first[:2] and state.read_bytes() == saved+b"\0",
+            "owner source and consumption")
+    if limit == "ratio":
+        replay = observe([*cmd, "--seed-spent"], wd, set(), set(), by_worker=[(set(), set())])
+        require(replay == [*first[:2], "blocked"], "checkpoint replay")
+    return first[:-1]+second[2:]
+
+
+def trial(cmd, inputs, kind, mode, *, owner=False):
     guard()
     name = "ve-policy.bin"
     data = (inputs/"payload"/name).read_bytes()
@@ -112,7 +134,10 @@ def trial(cmd, inputs, kind, mode):
         peer = pool.submit(witness, seed_listener, topic, data, wd, name, mode, received)
         try:
             restart = mode in ("restart", "resume-time", "pause-change")
-            answer = observe([*cmd, "--seed-"+mode], wd, allowed, ports, 40, workers=1+int(restart))
+            if owner:
+                answer = owner_restart(cmd, wd, allowed, ports, mode)
+            else:
+                answer = observe([*cmd, "--seed-"+mode], wd, allowed, ports, 40, workers=1+int(restart))
             seed_listener.sock.setblocking(False)
             try:
                 unexpected, _ = seed_listener.accept()
@@ -162,7 +187,7 @@ def trial(cmd, inputs, kind, mode):
             require(seconds == 2 and sent < 3*P//2, "time limit")
         elif mode not in ("pause-change", "pause-stop"):
             require(sent == P+B, "seed stop")
-        print("Read-only lab", kind, mode, "passed", flush=True)
+        print("Owner seed lab" if owner else "Read-only lab", kind, mode, "passed", flush=True)
 
 
 def suite(cmd, inputs):
@@ -172,3 +197,7 @@ def suite(cmd, inputs):
     for mode in ("pause-stop", "pause-change", "satisfied", "resume-time",
                  "first", "last", "manual", "time", "change", "edit"):
         trial(cmd, inputs, "hybrid", mode)
+    for kind in ("v1", "v2", "hybrid"):
+        trial(cmd, inputs, kind, "restart", owner=True)
+    for mode in ("resume-time", "pause-change"):
+        trial(cmd, inputs, "hybrid", mode, owner=True)
