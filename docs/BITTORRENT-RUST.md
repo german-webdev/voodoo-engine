@@ -122,6 +122,19 @@ The worker creates no session proxy. The pinned
 joins the owned session thread. Rust must also observe a clean process exit
 and join its pipe thread.
 
+Private worker protocol version 8 ends with exactly one `{"retired":8}` line
+and EOF. Accept LF or CRLF. A duplicate pause reply cannot confirm shutdown,
+even on a successful exit. Reject extra bytes, repeated fields and missing
+replies. Keep the EOF wait on the pipe thread under the request deadline.
+Update the lab worker and owner together. Seed checkpoints bind the build
+and cannot cross this version change. Finish any existing handoff with the
+matching lab build or retire the profile without resuming upload.
+
+The [offline pipe tests](../lab/tests/rasterbar.rs) also drop the second
+prepare reply after a clean seed suspension. A new worker may have touched
+staging. Its failure must invalidate the previous exit as evidence for
+releasing the lease.
+
 Run the long profile on each desktop. For each format the
 [witness](../lab/bt_recovery.py) serves a 64 MiB input until the owner asks
 for shutdown with a live peer and at least 8 MiB verified. The

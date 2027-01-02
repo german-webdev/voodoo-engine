@@ -159,7 +159,17 @@ fn retain_unconfirmed_grants_until_process_exit() {
         parent.close().unwrap();
         return;
     };
-    for mode in ["prepare", "drop", "missing", "exit", "clean"] {
+    for mode in [
+        "prepare",
+        "drop",
+        "missing",
+        "exit",
+        "stale",
+        "extra",
+        "duplicate",
+        "reopen",
+        "clean",
+    ] {
         let dir = tempfile::tempdir_in(&parent).unwrap();
         let stage = dir.path().canonicalize().unwrap().join("stage");
         let other = stage.with_file_name("other");
@@ -172,17 +182,43 @@ fn retain_unconfirmed_grants_until_process_exit() {
             format!(
                 r#"
 import runpy, sys
+from pathlib import Path
 w = runpy.run_path(sys.argv[1])
 w["admit"]()
-if w["receive"]()["op"] == "shutdown":
-    w["reply"]()
+prepare = w["receive"]()
+if prepare["op"] == "shutdown":
+    w["reply"](retired=8)
     sys.exit(0)
 mode = "{mode}"
 if mode == "prepare":
     sys.exit(0)
+if mode == "reopen" and "history" in prepare:
+    Path(__file__).with_name("reopened").touch(exist_ok=False)
+    sys.exit(0)
 w["reply"](staging_id="a"*64)
+if mode == "stale":
+    assert w["receive"]()["op"] == "run"
+    w["reply"]()
+    assert w["receive"]()["op"] == "pause"
+    w["reply"]()
+    # Duplicate the pause reply, then exit cleanly without a terminal reply.
+    w["reply"]()
+if mode == "reopen":
+    assert w["receive"]()["op"] == "recheck"
+    w["reply"](read=None)
+    assert w["receive"]()["op"] == "seed"
+    w["reply"]()
+    assert w["receive"]()["op"] == "stop_seed"
+    w["reply"]()
+    assert w["receive"]()["op"] == "seed_sample"
+    w["reply"](staging_id="a"*64, file_id="b"*64, uploaded=1, elapsed=2,
+               peers=0, state="manual")
 assert w["receive"]()["op"] == "shutdown"
-if mode != "missing":
+if mode == "duplicate":
+    print('{{"retired":0,"retired":8}}', flush=True)
+elif mode not in ("missing", "stale"):
+    w["reply"](retired=8)
+if mode == "extra":
     w["reply"]()
 sys.exit(int(mode == "exit"))
 "#
@@ -214,13 +250,27 @@ sys.exit(int(mode == "exit"))
             )
         };
         let mut b = new_owner();
-        let session = prepare(&mut b, 1, 1, &stage);
+        let session = if mode == "reopen" {
+            seed_session(&mut b, &stage)
+        } else {
+            prepare(&mut b, 1, 1, &stage)
+        };
         match mode {
             "prepare" => assert!(matches!(session, Err(Error::Unconfirmed))),
             "drop" => drop(session.unwrap()),
             "clean" => session.unwrap().shutdown().unwrap(),
             _ => {
                 let mut s = session.unwrap();
+                if mode == "stale" {
+                    s.run(1).unwrap();
+                } else if mode == "reopen" {
+                    s.recheck(&AtomicBool::new(false)).unwrap();
+                    s.seed_read_only(&other).unwrap();
+                    s.pause().unwrap();
+                    assert!(matches!(s.sample().unwrap().state, State::Paused));
+                    assert_eq!(s.seed_read_only(&other), Err(Error::Unconfirmed));
+                    assert!(dir.path().join("reopened").is_file());
+                }
                 assert_eq!(s.shutdown(), Err(Error::Unconfirmed));
                 assert_eq!(s.shutdown(), Err(Error::Unconfirmed));
             }
@@ -240,6 +290,42 @@ sys.exit(int(mode == "exit"))
     std::fs::File::create_new(Path::new(&parent).join("passed"))
         .and_then(|mut file| std::io::Write::write_all(&mut file, b"ok"))
         .unwrap();
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn seed_session(b: &mut Rasterbar, stage: &Path) -> Result<Box<dyn Session>, Error> {
+    let raw = format!(
+        "d8:announce31:http://127.0.0.1:19082/announce4:infod6:lengthi49152e4:name1:x12:piece lengthi16384e6:pieces60:{}ee",
+        "a".repeat(60)
+    );
+    let m = b.inspect(
+        raw.as_bytes(),
+        &Limits {
+            metadata_bytes: raw.len(),
+            pieces: 3,
+            payload_bytes: 49_152,
+            ..limits()
+        },
+    )?;
+    b.prepare(
+        &m,
+        Selection {
+            manifest: m.id,
+            files: vec![0],
+        },
+        Grant {
+            task: 1,
+            epoch: 1,
+            staging_root: stage,
+            resume: None,
+        },
+        Policy {
+            discovery: Discovery::Tracker(0),
+            seed: Seed::UntilStopped,
+            upload_bytes_per_second: std::num::NonZeroU64::new(65536),
+            ..policy()
+        },
+    )
 }
 
 #[test]

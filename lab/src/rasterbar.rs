@@ -22,12 +22,17 @@ mod handoff;
 const MAX_INPUT: usize = 16 << 20;
 const MAX_REPLY: u64 = 48 << 20;
 const TICK: Duration = Duration::from_millis(20);
-const BUILD: &str = "rasterbar-2.1.3/lab-worker-7";
+const BUILD: &str = "rasterbar-2.1.3/lab-worker-8";
 type Result<T> = std::result::Result<T, Error>;
+
+struct Request {
+    bytes: Vec<u8>,
+    terminal: bool,
+}
 
 struct Worker {
     child: Child,
-    commands: Option<mpsc::SyncSender<Vec<u8>>>,
+    commands: Option<mpsc::SyncSender<Request>>,
     replies: mpsc::Receiver<Value>,
     pump: Option<thread::JoinHandle<()>>,
     retired: bool,
@@ -46,14 +51,14 @@ impl Worker {
             .map_err(|_| Error::Unsupported)?;
         let mut input = child.stdin.take().ok_or(Error::Unconfirmed)?;
         let mut output = BufReader::new(child.stdout.take().ok_or(Error::Unconfirmed)?);
-        let (commands, requests) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (commands, requests) = mpsc::sync_channel::<Request>(1);
         let (sender, replies) = mpsc::sync_channel(1);
         // Keep both blocking pipe directions off the owner so cancellation
         // and deadlines also apply while sending large metainfo.
         let pump = thread::Builder::new()
             .spawn(move || {
                 for request in requests {
-                    if input.write_all(&request).is_err() {
+                    if input.write_all(&request.bytes).is_err() {
                         break;
                     }
                     let mut line = Vec::new();
@@ -64,6 +69,17 @@ impl Worker {
                         .is_err()
                         || line.last() != Some(&b'\n')
                     {
+                        break;
+                    }
+                    if request.terminal {
+                        // Keep the EOF wait under the command deadline. A stale
+                        // pause reply, a duplicate field or trailing output
+                        // cannot stand in for one final acknowledgement.
+                        drop(input);
+                        let reply = terminal_reply(&line, matches!(output.fill_buf(), Ok([])));
+                        // Let the owner reap a normally exiting worker even
+                        // when its terminal frame failed validation.
+                        let _ = sender.send(reply);
                         break;
                     }
                     let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
@@ -111,7 +127,10 @@ impl Worker {
         self.commands
             .as_ref()
             .ok_or(Error::Unconfirmed)?
-            .try_send(bytes)
+            .try_send(Request {
+                bytes,
+                terminal: op == Some("shutdown"),
+            })
             .map_err(|_| Error::Unconfirmed)?;
         let mut until = Instant::now() + Duration::from_secs(30);
         loop {
@@ -178,6 +197,18 @@ impl Worker {
     }
 }
 
+fn terminal_reply(line: &[u8], eof: bool) -> Value {
+    let Some(body) = line.strip_suffix(b"\n") else {
+        return Value::Null;
+    };
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    if eof && body == br#"{"retired":8}"# {
+        serde_json::from_slice(body).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
 fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
     let fields = value.as_object().ok_or(Error::Unconfirmed)?;
     if fields.contains_key("error") {
@@ -189,6 +220,12 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
         });
     }
     let keys: &[&str] = match op {
+        Some("shutdown") => {
+            if value["retired"] != 8 {
+                return Err(Error::Unconfirmed);
+            }
+            &["retired"]
+        }
         None => &[
             "identity",
             "digest",
@@ -272,7 +309,29 @@ fn validate_reply(value: Value, op: Option<&str>) -> Result<Value> {
 
 #[test]
 fn require_exact_acknowledgement() {
-    assert!(validate_reply(json!({}), Some("shutdown")).is_ok());
+    for ending in ["\n", "\r\n"] {
+        let line = format!("{{\"retired\":8}}{ending}");
+        assert_eq!(terminal_reply(line.as_bytes(), true), json!({"retired": 8}));
+        assert_eq!(terminal_reply(line.as_bytes(), false), Value::Null);
+    }
+    for invalid in [
+        b"{}\n".as_slice(),
+        b"{\"retired\":8}",
+        b"{\"retired\":8}\r\r\n",
+    ] {
+        assert_eq!(terminal_reply(invalid, true), Value::Null);
+    }
+    assert!(validate_reply(json!({"retired":8}), Some("shutdown")).is_ok());
+    for bad in [
+        json!({}),
+        json!({"retired":7}),
+        json!({"retired":8,"extra":true}),
+    ] {
+        assert_eq!(
+            validate_reply(bad, Some("shutdown")),
+            Err(Error::Unconfirmed)
+        );
+    }
     assert_eq!(
         validate_reply(
             json!({"done":1,"verified":2,"uploaded":0,"peers":1,"stall":"none"}),
