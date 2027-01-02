@@ -67,6 +67,10 @@ gets a separate ETW trace. Require an empty owner destination set throughout,
 an empty worker set on replacement and replay, and the original approved
 tracker and peer for each active segment.
 
+Require the [BT-10 command and API cases](BITTORRENT-RUST.md#bt-10-policy-through-the-lab-api-and-command)
+by name. For the occupied checkpoint case check the silent successor
+separately from the first worker's tracker and peer.
+
 ## Observations
 
 The guests ran Windows 10 Enterprise Evaluation 22H2 build 19045.2006 and Windows 11 Enterprise Evaluation 26H2 build 26300.9457. Both used four virtual processors with 6 GiB and 8 GiB respectively and no network adapter. Retain the following failures when evaluating later attempts.

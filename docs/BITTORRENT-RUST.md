@@ -155,6 +155,45 @@ The peer queues 16 requests. The worker paces each reply and checks time and cum
 
 A separate native polling experiment on the same size fixture exposed the reason for the send boundary. At 1 MiB/s the native counter reached 240 KiB for a 192 KiB threshold and the peer observed a truncated message. At 32 KiB/s the stream also ended mid-frame. The worker therefore makes each send decision before queuing the block. The live trial does not qualify arbitrary peers, general CLI or production publication, durable counters, concurrent untrusted filesystem writers or recovery after the owner itself exits.
 
+### BT-10 policy through the lab API and command
+
+The supervisor runs the same hybrid fixture through typed Rust policies and
+the [lab command](../lab/examples/bt_trial.rs). Only the isolated supervisor
+may launch it. The installed command remains unchanged. The v1 lab policy
+defaults to `Seed::Off`. The owner reports the effective policy from the
+prepared session, creates one synthetic publication after a complete check,
+then asks the session to start under that policy. An off decision returns
+`Stop::Disabled` with no seed worker activity. Upload during the download
+has its own positive rate in these trials.
+
+The lab's `--publish` command requires `--upload-bps` from 16384 through
+1048576. The [parser](../lab/src/bt/seed_options.rs) accepts unsigned decimal
+integers and rejects unknown, duplicate or incomplete options. No option
+supplies an endpoint or path. The supervisor always sets 65536 bytes/s.
+
+| Additional arguments | Effective policy and observed result |
+| --- | --- |
+| Omitted or `--seed off` | No post-publication announce or uploaded block |
+| `--seed manual` | Run until stopped. Exercise a manual stop and a separate replacement after one block |
+| `--seed limited --seconds 2` | Count two active seconds |
+| `--seed limited --ratio-milli 500` | Stop at 50% of the full size including bytes already uploaded. Repeat across two owners |
+| `--seed limited --seconds 2 --ratio-milli 500` | Reach the time limit first |
+| `--seed limited --ratio-milli 500 --seconds 30` | Reach the ratio first |
+| `--seed limited --seconds 30 --ratio-milli 250` | The upload during download already exceeds 25%. Stop without renewed contact |
+
+Manual stop and pause requests come from the witness via fresh profile
+markers. Only a separate `--resume-seed` invocation with the same options
+may spend the checkpoint. Compare each mode, publication count, stop reason,
+peer payload, tracker counters and active time against the same expectations
+as the API trials. After restart also request a manual stop on the first new
+block. Require exactly one resumed block, a manual reason below the ratio
+threshold and the same cumulative peer and tracker counts across both owners.
+Require eleven command trials and three additional API
+controls for omission, explicit off and an occupied checkpoint. In the
+collision case the old bytes must survive, seeding must stay stopped, and a
+second task must fail to claim the staging directory until shutdown. After
+shutdown prepare and retire that task without contacting a peer or tracker.
+
 ### Restart while seeding
 
 On a local single-file grant the Rust owner can suspend an active seed. Join the sender, record cumulative payload, active nanoseconds and the result identity, then require confirmed worker exit. Keep the staging lease, epoch, original bounded metainfo and policy in the owner. Never restore seed authority from a resume blob. Explicit stop revokes restart. A terminal time or ratio decision cannot be resumed.
