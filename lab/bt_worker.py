@@ -42,11 +42,12 @@ def admit():
     else:
         admitted = inspect(raw, limits)
     layout = admitted.layout
+    storage = {"storage": "proc-fd-1"} if sys.platform == "linux" else {}
     reply(identity=list(admitted.identity), digest=list(sha256(admitted.raw).digest()),
           v1=bool(layout.v1), v2=bool(layout.v2), private=layout.private,
           reservable=len(layout.files) == 1 and layout.files[0].size > 2*layout.piece,
           files=[[f.path, f.size] for f in layout.files],
-          trackers=[[url.decode("ascii") for url in tier] for tier in admitted.tiers])
+          trackers=[[url.decode("ascii") for url in tier] for tier in admitted.tiers], **storage)
     return admitted
 
 
@@ -245,7 +246,13 @@ def serve(admitted, outage_type=Outage):
               last >= 2 and (not uploading or not root.joinpath(*layout.files[0].path).exists()), "upload grant")
     host = source.targets[0][1] if source.targets else V4
     check(all(t[1] == host for t in source.targets), "mixed address families")
-    session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
+    pins = None
+    if sys.platform == "linux":
+        from bt_pins import PinnedFiles
+        lease = msg.get("lease")
+        check(lease == [meta.st_dev, meta.st_ino], "staging identity")
+        pins = PinnedFiles(root, layout, lease, fresh=uploading)
+    session, handle, indices, count = open_handle(lt, admitted, root, transport, host, pins)
     fallback = transport == "mixed"
     baseline = source.uploaded
 
@@ -293,7 +300,7 @@ def serve(admitted, outage_type=Outage):
         if switch:
             source.retire_tracker(downloaded)
             peer = source.start(downloaded)
-        session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
+        session, handle, indices, count = open_handle(lt, admitted, root, transport, host, pins)
         apply_selection()
         if outage is not None:
             outage.arm(lt, session, handle, host)
@@ -345,7 +352,7 @@ def serve(admitted, outage_type=Outage):
             # Reopen the private staging data offline. No endpoint or resume blob
             # is passed to the native handle. A mismatch cannot start a download.
             identity, wanted = admitted.identity, [0]
-            recheck(root, layout, cancelled)
+            recheck(root, layout, cancelled, pins)
             apply_selection()
             handle.resume()
             deadline = time.monotonic()+8
@@ -355,10 +362,14 @@ def serve(admitted, outage_type=Outage):
                 time.sleep(.02)
             pause_and_flush(lt, session, handle)
             checked = True
+        if pins is not None:
+            pins.verify()
         reply(staging_id=staging_id)
         while True:
             msg = receive()
             op = msg["op"]
+            if pins is not None:
+                pins.verify()
             if op == "shutdown":
                 check(not running, "pause before shutdown")
                 break
@@ -534,14 +545,16 @@ def serve(admitted, outage_type=Outage):
                     # Even a failed started event on resume may select another tracker.
                     # Never reactivate an old peer list or a previous upload grant.
                     retire()
-                    session, handle, indices, count = open_handle(lt, admitted, root, transport, host)
+                    session, handle, indices, count = open_handle(lt, admitted, root, transport, host, pins)
                 source.stop(downloaded)
                 running = False
+                if pins is not None:
+                    pins.verify()
             elif op in ("recheck", "check_next"):
                 check(not running, "pause first")
                 if op == "recheck":
                     checked = False
-                    scanning = scan(root, layout, cancelled)
+                    scanning = scan(root, layout, cancelled, pins)
                 check(scanning is not None, "scan not started")
                 progress = next(scanning, None)
                 if progress is None:
@@ -563,6 +576,11 @@ def serve(admitted, outage_type=Outage):
                 retire()
         finally:
             source.stop()
+    # Never recycle a mapped descriptor while a native session could reopen it.
+    # On a failed drain the disposable process keeps the pins until exit.
+    if pins is not None:
+        pins.verify()
+        pins.close()
     reply(retired=8)
 
 

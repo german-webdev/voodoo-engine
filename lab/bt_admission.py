@@ -300,6 +300,9 @@ if __name__ == "__main__":
         for scenario in DESTINATIONS:
             run(inputs, scenario)
         suite(inputs, cmd)
+        if len(sys.argv) >= 3 and sys.platform == "linux":
+            from bt_pin_trial import suite as pins
+            pins(cmd, inputs, seed, check_subset)
         if len(sys.argv) >= 3:
             # Exercise the transition around the intermittent mainline failure.
             # Every attempt must pass, including the first one.

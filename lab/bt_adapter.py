@@ -44,7 +44,7 @@ def select(identity, admitted, wanted, indices, count):
     return priorities
 
 
-def open_handle(lt, admitted, root, transport="tcp", host="127.0.0.1"):
+def open_handle(lt, admitted, root, transport="tcp", host="127.0.0.1", pins=None):
     layout = admitted.layout
     params = lt.load_torrent_buffer(admitted.raw)
     indices, count = mapping(lt, params.ti, layout)
@@ -53,7 +53,10 @@ def open_handle(lt, admitted, root, transport="tcp", host="127.0.0.1"):
                     f.override_web_seeds | f.default_dont_download | f.paused)
     params.trackers = []
     params.tracker_tiers = []
-    params.save_path = str(root.resolve())
+    if pins is None:
+        params.save_path = str(root.resolve())
+    else:
+        names = pins.configure(params, indices)
     check(transport in ("tcp", "utp", "mixed") and host in ("127.0.0.1", "::1"), "transport")
     check(transport == "tcp" or (not layout.private and host == "127.0.0.1"), "uTP profile")
     session = lt.session(dict(
@@ -72,6 +75,9 @@ def open_handle(lt, admitted, root, transport="tcp", host="127.0.0.1"):
     classes.add_rule("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", mask)
     session.set_peer_class_filter(classes)
     handle = session.add_torrent(params)
+    if pins is not None:
+        mapped = handle.get_renamed_files()
+        check(mapped.export_filenames(params.ti.layout()) == names, "native mapping changed")
     return session, handle, indices, count
 
 

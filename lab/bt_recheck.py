@@ -35,20 +35,22 @@ def push(stack, digest):
     stack[height] = digest
 
 
-def recheck(root, layout, cancelled):
-    for _ in scan(root, layout, cancelled):
+def recheck(root, layout, cancelled, pins=None):
+    for _ in scan(root, layout, cancelled, pins):
         pass
 
 
-def scan(root, layout, cancelled):
+def scan(root, layout, cancelled, pins=None):
     """Report bytes read, never verified credit. Only exhaustion proves the result."""
     read = 0
+    if pins is not None:
+        pins.verify()
     pieces = Pieces(layout)
     pads = dict(layout.padding)
     for i, file in enumerate(layout.files):
         if i in pads:
             pieces.add(bytes(pads[i]))
-        path = Path(root, *file.path)
+        path = pins.paths[i] if pins is not None else Path(root, *file.path)
         check(path.is_file() and path.stat().st_size == file.size, "disk layout")
         stack = {}
         with path.open("rb") as source:
@@ -73,3 +75,5 @@ def scan(root, layout, cancelled):
     if pieces.pending:
         pieces.finish_piece()
     check(pieces.offset == len(layout.pieces), "incomplete recheck")
+    if pins is not None:
+        pins.verify()
