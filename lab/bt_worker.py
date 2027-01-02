@@ -206,7 +206,7 @@ def carried_upload(carry, staging_id):
 def serve(admitted, outage_type=Outage):
     msg = receive()
     if msg["op"] == "shutdown":
-        reply()
+        reply(retired=8)
         return
     route = msg["route"]
     check(msg["op"] == "prepare", "prepare")
@@ -563,7 +563,7 @@ def serve(admitted, outage_type=Outage):
                 retire()
         finally:
             source.stop()
-    reply()
+    reply(retired=8)
 
 
 def main(outage_type=Outage):

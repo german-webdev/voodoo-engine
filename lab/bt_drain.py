@@ -43,7 +43,7 @@ def trial():
 
     def reply(**fields):
         if "removed" in barriers:
-            check(not fields and barriers == ["paused", "flushed", "removed"],
+            check(fields == {"retired": 8} and barriers == ["paused", "flushed", "removed"],
                   "missing shutdown barrier")
             check(len(refs) == 2 and all(r() is None for r in refs), "live native wrapper")
             with Path("discarded").open("x", encoding="ascii") as output:
