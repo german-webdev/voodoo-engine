@@ -116,14 +116,15 @@ class Seed:
         deadline = monotonic()+3
         while True:
             self.tick()
-            for alert in self.session.pop_alerts():
-                if isinstance(alert, self.lt.read_piece_alert):
-                    check(alert.piece == index, "wrong seed piece")
-                    size = min(self.layout.piece, self.source.total-index*self.layout.piece)
-                    data = bytes(alert.buffer)
-                    start = index*self.layout.piece
-                    check(data == self.snapshot[start:start+size], "seed piece changed")
-                    return data
+            alert = next((a for a in self.session.pop_alerts()
+                          if isinstance(a, self.lt.read_piece_alert)), None)
+            if alert is not None:
+                check(alert.piece == index, "wrong seed piece")
+                size = min(self.layout.piece, self.source.total-index*self.layout.piece)
+                data = bytes(alert.buffer)
+                start = index*self.layout.piece
+                check(data == self.snapshot[start:start+size], "seed piece changed")
+                return data
             check(monotonic() < deadline, "seed read timeout")
             self.stop.wait(.005)
 

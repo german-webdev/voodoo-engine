@@ -89,6 +89,10 @@ done
 test "$(grep -c '^Consent lab 120 seconds passed$' "$work/results")" = 1
 for kind in v1 v2 hybrid; do
     if (( outage )); then
+        for variant in clean invalid; do
+            test "$(grep -Fxc "Drain lab $kind $variant passed" "$work/results")" = 1
+            echo "Drain lab $kind $variant passed"
+        done
         for variant in missing build path collision; do
             test "$(grep -Fxc "Recovery lab $kind $variant passed" "$work/results")" = 1
             echo "Recovery lab $kind $variant passed"

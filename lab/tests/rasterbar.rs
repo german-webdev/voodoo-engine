@@ -142,6 +142,106 @@ fn explicit_consent_and_revocation() {
     );
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn retain_unconfirmed_grants_until_process_exit() {
+    // Let the parent clean up after Windows closes the quarantined handles.
+    const KEY: &str = "VE_LAB_LEASE_TEST_PARENT";
+    let Some(parent) = std::env::var_os(KEY) else {
+        let parent = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "retain_unconfirmed_grants_until_process_exit"])
+            .env(KEY, parent.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(parent.path().join("passed")).unwrap(), b"ok");
+        parent.close().unwrap();
+        return;
+    };
+    for mode in ["prepare", "drop", "missing", "exit", "clean"] {
+        let dir = tempfile::tempdir_in(&parent).unwrap();
+        let stage = dir.path().canonicalize().unwrap().join("stage");
+        let other = stage.with_file_name("other");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let script = dir.path().join("offline.py");
+        // Keep real admission and framing, with no module or network access.
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import runpy, sys
+w = runpy.run_path(sys.argv[1])
+w["admit"]()
+if w["receive"]()["op"] == "shutdown":
+    w["reply"]()
+    sys.exit(0)
+mode = "{mode}"
+if mode == "prepare":
+    sys.exit(0)
+w["reply"](staging_id="a"*64)
+assert w["receive"]()["op"] == "shutdown"
+if mode != "missing":
+    w["reply"]()
+sys.exit(int(mode == "exit"))
+"#
+            ),
+        )
+        .unwrap();
+        let new_owner = || {
+            Rasterbar::new(
+                if cfg!(windows) { "python" } else { "python3" }.into(),
+                script.clone(),
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("bt_worker.py"),
+            )
+        };
+        let prepare = |b: &mut Rasterbar, task, epoch, root: &Path| {
+            let m = b.inspect(RAW, &limits()).unwrap();
+            b.prepare(
+                &m,
+                Selection {
+                    manifest: m.id,
+                    files: vec![0],
+                },
+                Grant {
+                    task,
+                    epoch,
+                    staging_root: root,
+                    resume: None,
+                },
+                policy(),
+            )
+        };
+        let mut b = new_owner();
+        let session = prepare(&mut b, 1, 1, &stage);
+        match mode {
+            "prepare" => assert!(matches!(session, Err(Error::Unconfirmed))),
+            "drop" => drop(session.unwrap()),
+            "clean" => session.unwrap().shutdown().unwrap(),
+            _ => {
+                let mut s = session.unwrap();
+                assert_eq!(s.shutdown(), Err(Error::Unconfirmed));
+                assert_eq!(s.shutdown(), Err(Error::Unconfirmed));
+            }
+        }
+        if mode != "clean" {
+            assert!(matches!(prepare(&mut b, 1, 2, &other), Err(Error::Blocked)));
+        }
+        drop(b);
+        let successor = prepare(&mut new_owner(), 2, 1, &stage);
+        if mode == "clean" {
+            successor.unwrap().shutdown().unwrap();
+        } else {
+            assert!(matches!(successor, Err(Error::Blocked)));
+        }
+        let _ = dir.keep();
+    }
+    std::fs::File::create_new(Path::new(&parent).join("passed"))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"ok"))
+        .unwrap();
+}
+
 #[test]
 fn pending_magnet_belongs_to_one_owner_and_generation() {
     let mut a = backend();

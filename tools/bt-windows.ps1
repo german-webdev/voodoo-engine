@@ -108,6 +108,12 @@ try {
             throw 'Incomplete consent trial'
         }
         foreach ($kind in 'v1', 'v2', 'hybrid') {
+            foreach ($variant in 'clean', 'invalid') {
+                if (@($report -ceq "Drain lab $kind $variant passed").Count -ne 1) {
+                    throw 'Incomplete shutdown trial'
+                }
+                "Drain lab $kind $variant passed"
+            }
             foreach ($variant in 'missing', 'build', 'path', 'collision') {
                 if (@($report -ceq "Recovery lab $kind $variant passed").Count -ne 1) {
                     throw 'Incomplete recovery trial'

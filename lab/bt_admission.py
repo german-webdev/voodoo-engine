@@ -311,6 +311,9 @@ if __name__ == "__main__":
                 source = torrent.with_suffix(".magnet") if magnet else torrent
                 print("repeat", i, end=" ", flush=True)
                 trial(cmd, source.read_bytes(), top, files, "recover" if magnet else "", restart=True)
+        if len(sys.argv) == 4 and os.environ.get("VE_BT_OUTAGE") == "1":
+            from bt_recovery import drains
+            drains(cmd, inputs)
     if len(sys.argv) == 4:
         from bt_sources import suite as sources
         sources(Path(sys.argv[3]).resolve())

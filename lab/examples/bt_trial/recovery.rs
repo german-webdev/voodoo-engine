@@ -17,6 +17,36 @@ fn deadline(start: Instant) -> Result<(), Error> {
     Ok(())
 }
 
+fn drain(
+    mut slot: Box<dyn Session>,
+    start: Instant,
+    invalid: bool,
+    verified: u64,
+) -> Result<(), Error> {
+    // Keep serving while the owner requests shutdown with a live peer.
+    File::create_new("draining").map_err(|_| Error::Storage)?;
+    let result = slot.shutdown();
+    if invalid {
+        assert_eq!(result, Err(Error::Unconfirmed));
+        assert_eq!(slot.shutdown(), Err(Error::Unconfirmed));
+    } else {
+        result?;
+        slot.shutdown()?;
+        assert!(matches!(slot.sample(), Err(Error::Blocked)));
+    }
+    drop(slot);
+    File::create_new("retired").map_err(|_| Error::Storage)?;
+    // The supervisor tests the OS lease while this process is still alive.
+    while !Path::new("witnessed")
+        .try_exists()
+        .map_err(|_| Error::Storage)?
+    {
+        deadline(start)?;
+    }
+    println!("drain {verified}");
+    Ok(())
+}
+
 pub fn trial(
     backend: &mut Rasterbar,
     limits: &Limits,
@@ -28,6 +58,7 @@ pub fn trial(
         return Err(Error::Invalid);
     }
     let cut = matches!(mode, "--cut" | "--cut-collision");
+    let draining = matches!(mode, "--drain" | "--drain-invalid");
     let hint = match mode {
         "--restore-build" | "--restore-path" => Some(Resume {
             build: if mode == "--restore-build" {
@@ -42,13 +73,13 @@ pub fn trial(
                 b"d9:save_path7:../trape".to_vec()
             },
         }),
-        "--restore-missing" | "--cut" | "--cut-collision" => None,
+        "--restore-missing" | "--cut" | "--cut-collision" | "--drain" | "--drain-invalid" => None,
         _ => return Err(Error::Invalid),
     };
     let root = std::env::current_dir()
         .map_err(|_| Error::Storage)?
         .join("payload");
-    let epoch = if cut { 1 } else { 2 };
+    let epoch = if cut || draining { 1 } else { 2 };
     let mut slot = backend.prepare(
         &manifest,
         Selection {
@@ -79,6 +110,20 @@ pub fn trial(
         let sample = slot.sample()?;
         if sample.uploaded != 0 || (cut && sample.verified_selected > PREFIX) {
             return Err(Error::Unconfirmed);
+        }
+        if draining && sample.verified_selected >= PREFIX {
+            if sample.peers != 1
+                || !matches!(sample.state, State::Running)
+                || sample.verified_selected >= TOTAL
+            {
+                return Err(Error::Unconfirmed);
+            }
+            return drain(
+                slot,
+                start,
+                mode == "--drain-invalid",
+                sample.verified_selected,
+            );
         }
         if cut && sample.verified_selected == PREFIX {
             if sample.peers != 1 {

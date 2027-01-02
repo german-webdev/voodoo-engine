@@ -99,6 +99,47 @@ On restart keep the handle paused until an explicit run on the new epoch. The tr
 
 For the final disk check, the [worker](../lab/bt_recheck.py) yields read progress at the first block boundary crossing each MiB. Progress does not authorize seeding. Cancel after a real MiB of I/O, close the suspended scan before acknowledging cancellation and require a paused session with zero peers. Restart at byte zero and require all 64 reports and the terminal successful hash checks. A stuck read gets at most one second after cancellation before the owner treats the worker as unconfirmed. Keep the grant on failure. Version 6 introduced the private recheck protocol. The public engine API is unchanged.
 
+## Shutdown during a transfer
+
+The [owner](../lab/src/rasterbar.rs) reserves the OS lease before exposing a
+staging path to the worker. A missing prepare reply can leave an open file.
+Retain the task generation and the lease in that case. Once exposed, only a
+confirmed shutdown releases the handle. Losing the session object or even the
+backend must leave the lease held until the owner process exits. The lab bounds
+active and abandoned leases together to 64 per process. At capacity refuse
+new grants before consuming a seed checkpoint. After an unconfirmed exit,
+retire the disposable profile. A new process must start from a trusted grant
+and recheck any payload it keeps.
+
+The [binding](https://github.com/arvidn/libtorrent/blob/87b77c039e98200e0e7625ddc5bdc55b44c7f2c1/bindings/python/src/session.cpp#L635-L646)
+wraps pointers into the current alert queue. Copy values or bytes before the
+next drain. Wait for a fresh pause, explicit flush and removal as applicable.
+The [removal alert](https://github.com/arvidn/libtorrent/blob/87b77c039e98200e0e7625ddc5bdc55b44c7f2c1/include/libtorrent/alert_types.hpp#L256-L270)
+can precede the end of I/O. Join the seed sender, release its references,
+drop the torrent handle and destroy the session before the final reply.
+The worker creates no session proxy. The pinned
+[destructor](https://github.com/arvidn/libtorrent/blob/87b77c039e98200e0e7625ddc5bdc55b44c7f2c1/src/session.cpp#L442-L459)
+joins the owned session thread. Rust must also observe a clean process exit
+and join its pipe thread.
+
+Run the long profile on each desktop. For each format the
+[witness](../lab/bt_recovery.py) serves a 64 MiB input until the owner asks
+for shutdown with a live peer and at least 8 MiB verified. The
+[test worker](../lab/bt_drain.py) withholds piece completion alerts. Check
+progress against the discarded piece indices, actual requests and disk bytes.
+Require the pause, flush and removal sequence and expired weak references to
+both native wrappers before the reply. Repeat with an extra field in the
+final reply. Both processes must exit cleanly in both cases. The negative
+case requires the Rust owner to reject the reply and keep the OS lease even
+after dropping the session.
+
+Check the lease during transfer, after shutdown while the owner is alive,
+one second later and after owner exit. Compare payload bytes and modification
+time over that interval and check the digest again after exit. Reject any
+unexpected tracker or peer destination, upload or publication. This checks
+loss of piece notifications and the observed window for late writes. It does
+not simulate loss of every native alert category or a power failure.
+
 ## Losing a live peer
 
 Use the [long supervisor](../lab/bt_outage.py) after the standard suite. The Windows launcher requires it. On Ubuntu run [the long profile with a disposable scratch volume](BITTORRENT-LINUX.md#storage-pressure) for fifteen two-minute interruptions and nine initial stalls. The ordinary CI invocation omits this long profile.
